@@ -1925,6 +1925,9 @@ def _type_stock_lookup(sku, driver, digits, colour, page_wait, read, *, optimist
                 f"The search form came back blank for {sku} — AS400 has no such stock number."
             )
             err.screen = screen
+            # El buscador sigue ahí: el siguiente número se teclea sin salir
+            # (Rafael, 3 dic 2026: tras la X se puede poner el siguiente SKU de inmediato).
+            err.blank_form = True
             raise err
         # Lo que sabemos aqui es que HAY numero de stock y no hay campos que
         # leer. Decir «es la pantalla de NOTES» es una afirmacion que este

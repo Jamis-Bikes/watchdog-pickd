@@ -382,3 +382,42 @@ def test_nothing_is_kept_with_writes_off(monkeypatch):
     writes, fn = recorder()
     sr.run_step(object(), "03-4035BL", write_fn=fn)
     assert client.rows == []
+
+
+def test_a_blank_search_form_stays_on_the_search_for_the_next_code(monkeypatch):
+    """Rafael, 3 dic 2026: tras la X de un número que el AS400 no tiene se puede
+    teclear el siguiente de inmediato; no hace falta salir al menú y volver a la 2."""
+    err = StockSkuNotFound("blank")
+    err.blank_form = True
+    capture_returns(monkeypatch, err)
+    writes, fn = recorder()
+    res = sr.run_step(object(), "03-4035BLT", write_fn=fn)
+    assert res["action"] == "unknown" and res["returned"] is None and res["on_search"] is True
+    assert writes == [("03-4035BLT", "03-4035BL", None, "r1")]
+
+
+def test_a_miss_on_the_blank_search_does_not_walk_to_the_menu(monkeypatch):
+    import as400_capture
+    from tests.test_sku_enrichment import _gap_harness
+
+    _gap_harness(monkeypatch)
+    monkeypatch.setattr(
+        sr,
+        "_flag",
+        lambda client=None: {"enabled": True, "config": {**CFG, "max_per_gap": 2}},
+    )
+    walks = []
+    monkeypatch.setattr(as400_capture, "return_to_menu", lambda d: walks.append(1))
+    hops = []
+
+    def step(driver, code, **kw):
+        hops.append(kw.get("on_search_screen"))
+        sr._finish("r1", code, "not in AS400")
+        return {"action": "unknown", "sku": code, "returned": None, "on_search": True}
+
+    monkeypatch.setattr(sr, "run_step", step)
+    import auto_scanner
+
+    auto_scanner._run_sku_gap()
+    # El segundo código se teclea donde está el terminal y no hubo viaje al menú.
+    assert hops == [False, True] and walks == []
