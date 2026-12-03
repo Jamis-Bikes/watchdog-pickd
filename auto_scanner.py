@@ -1268,7 +1268,10 @@ def _loop() -> None:
 
             left = operator_sentinel.emergency_remaining()
             if left > 0:
-                _note_gap(f"stopped by the operator (Delete ×2) — {left / 60:.0f} min left")
+                _note_gap(
+                    "stopped by the operator (Delete ×2) — "
+                    + (f"{left:.0f} s left" if left < 120 else f"{left / 60:.0f} min left")
+                )
             # Una petición de PickD tampoco teclea con alguien en Bay 2: espera,
             # y el board lo dice con `operator_seen_at` del latido.
             _interruptible_wait(IDLE_POLL_SEC, wake_on_request=False)

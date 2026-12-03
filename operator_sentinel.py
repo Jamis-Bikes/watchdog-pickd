@@ -18,7 +18,7 @@ JavaScript-for-Automation process (`scripts/operator_sentinel.js`, ~3 % CPU):
     stops at its next keystroke and stays off until the operator has been still
     for `SCAN_IDLE_THRESHOLD_SEC` (60 s), the same gate as before;
   - **Delete twice within two seconds** — the emergency stop: hands off the
-    terminal for `OPERATOR_EMERGENCY_STOP_SEC` (30 min).
+    terminal for `OPERATOR_EMERGENCY_STOP_SEC` (30 s; was 30 min until 3 dic 2026).
 
 Only the AUTOMATED thread is stopped (`as400_capture.mark_automated_thread`): a
 button the operator presses in the Bay 2 UI is the operator, and still works.
@@ -49,7 +49,7 @@ def _now() -> float:
 
 
 def emergency_stop_sec() -> float:
-    return max(0.0, float(os.getenv("OPERATOR_EMERGENCY_STOP_SEC", "1800")))
+    return max(0.0, float(os.getenv("OPERATOR_EMERGENCY_STOP_SEC", "30")))
 
 
 def idle_threshold_sec() -> float:
@@ -123,8 +123,8 @@ def _run() -> None:
                 meaning = on_signal(line)
                 if meaning == "emergency_stop":
                     log.warning(
-                        "OPERATOR: Delete ×2 — emergency stop, hands off the AS400 for %.0f min",
-                        emergency_stop_sec() / 60,
+                        "OPERATOR: Delete ×2 — emergency stop, hands off the AS400 for %.0f s",
+                        emergency_stop_sec(),
                     )
                 elif line.strip() == "READY":
                     log.info("operator sentinel: watching the mouse and the Delete key")

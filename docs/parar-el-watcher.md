@@ -6,7 +6,7 @@ movemos el mouse»*. Desde `operator_sentinel.py`:
 | Qué haces | Qué hace el watcher |
 |---|---|
 | **Mover el ratón**, hacer clic o scroll | Suelta el teclado en la siguiente tecla que iba a mandar y no vuelve hasta que el ratón lleve **60 s** quieto (`SCAN_IDLE_THRESHOLD_SEC`). |
-| **Delete dos veces** (en menos de 2 s) | **Parada de emergencia: 30 minutos** sin tocar el AS400 (`OPERATOR_EMERGENCY_STOP_SEC`). El latido dice `stopped by the operator (Delete ×2)`. |
+| **Delete dos veces** (en menos de 2 s) | **Parada de emergencia: 30 segundos** (eran 30 minutos hasta el 3 dic 2026: Rafael, «30 minutos es demasiado»; un Delete doble al borrar un campo a mano la disparaba sin querer) sin tocar el AS400. El umbral del ratón (60 s sin moverlo) sigue aplicando tras la última tecla (`OPERATOR_EMERGENCY_STOP_SEC`). El latido dice `stopped by the operator (Delete ×2)`. |
 | El botón «get orders now» de la UI | Siempre funciona: es una persona pidiéndolo. |
 
 **Por qué antes no escuchaba.** El watcher reconocía a una persona comparando el reloj de inactividad
