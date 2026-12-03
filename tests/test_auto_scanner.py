@@ -311,6 +311,15 @@ def test_the_hold_is_finite_so_a_forgotten_screen_comes_back():
     assert 0 < auto_scanner.OPERATOR_HOLD_SEC <= 3600
 
 
+def test_a_blank_stock_search_is_left_alone_for_30_seconds_not_ten_minutes():
+    # Rafael, 3 dic 2026: the watcher stood down on a blank stock search for 10 minutes, taking
+    # a capture and pausing, writing nothing. The other operator screens keep the long hold.
+    from as400_capture import STATE_CUSTOMER_DISPLAY, STATE_STOCK_INQUIRY
+
+    assert auto_scanner.operator_hold_sec(STATE_STOCK_INQUIRY) == 30.0
+    assert auto_scanner.operator_hold_sec(STATE_CUSTOMER_DISPLAY) == auto_scanner.OPERATOR_HOLD_SEC
+
+
 # ── the watchdog was impersonating the operator ──────────────────────────────
 #
 # The driver types with `System Events keystroke`, which posts real HID events,

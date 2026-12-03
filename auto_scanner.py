@@ -135,6 +135,18 @@ OPERATOR_SCREENS = (STATE_CUSTOMER_DISPLAY, STATE_CUSTOMER_INQUIRY, STATE_STOCK_
 # How long the terminal is left alone once it looks like somebody is using it,
 # before assuming they walked away and forgot.
 OPERATOR_HOLD_SEC = float(os.getenv("SCAN_OPERATOR_HOLD_SEC", "600"))
+# The stock search is the exception (Rafael, 3 dic 2026: «ponle solo 30 segundos»): a blank search
+# left open is not somebody reading, and with the full ten minutes the watcher stood down —
+# screen, pause, screen, pause — for as long as it took, writing nothing. Thirty seconds without a
+# key or a mouse move and it takes the terminal back.
+STOCK_INQUIRY_HOLD_SEC = float(os.getenv("SCAN_STOCK_INQUIRY_HOLD_SEC", "30"))
+
+
+def operator_hold_sec(parked) -> float:
+    """How long the terminal is left alone on `parked` after the last person's input."""
+    return STOCK_INQUIRY_HOLD_SEC if parked == STATE_STOCK_INQUIRY else OPERATOR_HOLD_SEC
+
+
 # Catalogue work long enough to count as "the wait already happened". Below this
 # there was nothing to do — an empty queue, the feature off, the operator on the
 # keyboard — and asking the AS400 for the same missing order every few seconds
@@ -1346,7 +1358,7 @@ def _loop() -> None:
                 idle_now = operator_idle_seconds()
                 if (
                     parked in OPERATOR_SCREENS
-                    and idle_now < OPERATOR_HOLD_SEC
+                    and idle_now < operator_hold_sec(parked)
                     and not ignoring_operator()
                 ):
                     if _operator_since is None:
