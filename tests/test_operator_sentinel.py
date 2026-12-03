@@ -32,6 +32,15 @@ def test_delete_twice_within_two_seconds_is_the_emergency_stop():
     assert not osn.hands_off(now=101.5 + 1800 + 61)
 
 
+def test_the_emergency_stop_lasts_30_seconds_by_default(monkeypatch):
+    monkeypatch.delenv("OPERATOR_EMERGENCY_STOP_SEC", raising=False)
+    assert osn.emergency_stop_sec() == 30.0
+    osn.on_signal("DELETE", now=100.0)
+    assert osn.on_signal("DELETE", now=101.0) == "emergency_stop"
+    assert osn.emergency_remaining(now=101.0 + 29) > 0
+    assert osn.emergency_remaining(now=101.0 + 31) == 0
+
+
 def test_two_deletes_far_apart_are_not_a_stop():
     osn.on_signal("DELETE", now=100.0)
     assert osn.on_signal("DELETE", now=105.0) == "operator"
