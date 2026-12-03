@@ -346,6 +346,7 @@ def run_step(driver, code: str, *, on_search_screen=False, client=None, write_fn
     home = (cfg.get("home") or {}).get(code)
     write_fn = write_fn or write
     result: dict
+    blank_form = False
     try:
         screen = (
             capture_stock_inquiry(code, driver, on_search_screen=True)
@@ -370,6 +371,10 @@ def run_step(driver, code: str, *, on_search_screen=False, client=None, write_fn
         _finish(rev, code, "not in AS400")
         log.info("stock reread %s: AS400 has no such number", code)
         result = {"action": "unknown", "sku": code, "why": str(e)}
+        # La búsqueda en blanco es la propia respuesta del AS400 a un número que
+        # no tiene, y sigue en el buscador: el siguiente código se teclea ahí, sin
+        # salir al menú y volver a entrar con la 2 (Rafael, 3 dic 2026).
+        blank_form = bool(getattr(e, "blank_form", False))
     except StockScreenMismatch as e:
         _failed(rev, code, str(e))
         result = {"action": "mismatch", "sku": code, "why": str(e)}
@@ -396,5 +401,5 @@ def run_step(driver, code: str, *, on_search_screen=False, client=None, write_fn
             result["on_search"] = False
     else:
         result["returned"] = None
-        result["on_search"] = False
+        result["on_search"] = result["action"] == "unknown" and blank_form
     return result

@@ -1427,7 +1427,7 @@ def test_a_blank_search_form_means_as400_has_no_such_number():
             pass
 
     # En blanco → el numero no existe, y se marca para no volver a pedirlo.
-    with pytest.raises(as400_capture.StockSkuNotFound):
+    with pytest.raises(as400_capture.StockSkuNotFound) as blank:
         as400_capture.capture_stock_inquiry(
             "30-0323",
             D(),
@@ -1436,6 +1436,8 @@ def test_a_blank_search_form_means_as400_has_no_such_number():
             read_fn=lambda: BUSQUEDA_EN_BLANCO,
             on_search_screen=True,
         )
+    # Sigue en el buscador: quien llama puede teclear el siguiente sin salir (3 dic 2026).
+    assert blank.value.blank_form is True
 
     # Con numero pero sin campos → es NOTES, y eso sí es un tropiezo nuestro.
     with pytest.raises(as400_capture.StockScreenMismatch):

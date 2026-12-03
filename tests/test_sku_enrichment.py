@@ -1898,3 +1898,31 @@ def test_a_pool_number_as400_has_is_recorded_taken_and_nothing_is_registered(tmp
     assert update["verdict"] == "present"
     assert update["as400_description"]
     assert registered == []
+
+
+def test_a_blank_search_form_after_a_miss_is_on_the_search(tmp_path, monkeypatch):
+    """Rafael, 3 dic 2026: el siguiente número se teclea sin salir al menú."""
+    import sku_enrichment
+
+    monkeypatch.setenv("SKU_UNKNOWN_PATH", str(tmp_path / "u.json"))
+    monkeypatch.setenv("SKU_ENRICH_WRITE", "0")
+
+    def _no_existe(*a, **k):
+        e = sku_enrichment.StockSkuNotFound("blank")
+        e.blank_form = True
+        raise e
+
+    res = sku_enrichment.run_sku_step(
+        object(), {"sku": "01-0001"}, capture_fn=_no_existe, home="search", on_search_screen=True
+    )
+    assert res["action"] == "unknown" and res["on_search"] is True and res["returned"] is None
+    assert "01-0001" in sku_enrichment.load_unknown()  # sigue marcado: el AS400 no lo tiene
+
+    # Un «no existe» que no vino del buscador en blanco (otra forma de la pantalla) no se asume.
+    def _otro(*a, **k):
+        raise sku_enrichment.StockSkuNotFound("somewhere else")
+
+    res = sku_enrichment.run_sku_step(
+        object(), {"sku": "01-0002"}, capture_fn=_otro, home="search", on_search_screen=True
+    )
+    assert res["action"] == "unknown" and res["on_search"] is False

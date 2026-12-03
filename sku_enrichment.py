@@ -790,6 +790,16 @@ def run_sku_step(
     return result
 
 
+def _blank(e) -> dict:
+    """`on_search: True` cuando el «no existe» dejó el buscador en blanco: el
+    siguiente número se teclea ahí, sin salir al menú (Rafael, 3 dic 2026: «tras
+    la X se puede poner el siguiente SKU de inmediato»). Se revirtió el 12 sep
+    2026 una versión que suponía el estado sin mirarlo; ésta sólo lo asume cuando
+    la pantalla leída ES el buscador en blanco (`blank_form`), y si el siguiente
+    tecleo no aterriza en Stock Inquiry el camino optimista no marca nada."""
+    return {"on_search": True} if getattr(e, "blank_form", False) else {}
+
+
 def _look_up_without_colour(driver, row, sku, base, started, capture_fn, parse_fn, walk_out_fn):
     """The second question for a SKU AS400 did not know with its colour code.
 
@@ -917,13 +927,18 @@ def _look_up(
         # unless the caller is about to ask again without the colour code.
         if not mark_missing:
             log.info("SKU %s: %s — asking again without the colour before marking", sku, e)
-            return {"action": "unknown", "sku": sku, "why": str(e)}
+            return {"action": "unknown", "sku": sku, "why": str(e), **_blank(e)}
         if row.get("sd_probe"):
             record_probe(sku, "absent")
             log.info("SD probe %s: AS400 does not have it — free for an S/D", sku)
-            return {"action": "unknown", "sku": sku, "why": str(e)}
+            return {"action": "unknown", "sku": sku, "why": str(e), **_blank(e)}
         mark_unknown(sku)
         log.info("SKU %s: %s — marked, won't be asked again", sku, e)
+        # 3 dic 2026 (Rafael): «después de presionar X se puede poner el siguiente SKU de
+        # inmediato». Por eso el resultado lleva `on_search` cuando la pantalla leída es el
+        # buscador en blanco (`blank_form`), y el bucle no camina al menú. Lo de abajo se
+        # probó el 12 sep 2026 suponiendo el estado sin mirarlo, y se revirtió:
+        #
         # Probado y REVERTIDO el 12 sep 2026. Creí que tras un número muerto el
         # terminal quedaba en el buscador en blanco —listo para el siguiente— y
         # me salté la vuelta al menú. El ritmo empeoró: 13,5 s de media a 15,3.
@@ -934,7 +949,7 @@ def _look_up(
         # así que ahorrarse una vuelta de 29 s costaba una consulta rota que
         # valía lo mismo. Cuarta vez esta noche que supongo el estado de una
         # pantalla en vez de mirarla.
-        return {"action": "unknown", "sku": sku, "why": str(e)}
+        return {"action": "unknown", "sku": sku, "why": str(e), **_blank(e)}
     except StockScreenMismatch as e:
         keep_screen(sku, "mismatch", "X", getattr(e, "screen", ""))
         # ANY mismatch steps the SKU aside, and the asymmetry is the whole
@@ -1324,7 +1339,7 @@ def run_until_disturbed(
         # Stay optimistic while it keeps working. The moment one comes back
         # anything other than a clean read, we do not know what is on the
         # screen any more: walk the verified way home and verify the next one.
-        if action in ("read", "written"):
+        if action in ("read", "written") or res.get("on_search"):
             on_search = True
         else:
             on_search = False
