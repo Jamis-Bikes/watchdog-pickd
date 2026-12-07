@@ -158,6 +158,14 @@ La decisión vive en `why_not_now()`, que es pura y está testeada — un argume
 seguridad que sólo existiera dentro de un hilo en una Mac del almacén no lo podría
 revisar nadie. Se apaga con `AUTO_UPDATE=0`.
 
+**El repo es público a propósito, y así se queda** (decisión de Rafael, analizada en su momento;
+escrita aquí el 7 dic 2026 porque una sesión la encontró sin documentar y propuso volverlo
+privado). Público, Bay 2 sondea y hace `pull` sin credenciales: la computadora de la compañía
+no guarda las credenciales de GitHub de Rafael. Pasarlo a privado rompería la autoactualización
+en silencio (el daemon seguiría corriendo con su build viejo; lo delataría
+`as400_watcher_heartbeat.version` quieta). Por eso **nunca se versiona un secreto aquí**: la
+`service_role` y demás viven en el `.env` de Bay 2, y `.env.example` sólo lleva ejemplos.
+
 ## Actualizar a mano (un solo comando)
 
 ```bash
