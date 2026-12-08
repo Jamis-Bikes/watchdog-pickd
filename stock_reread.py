@@ -59,8 +59,8 @@ from parser import parse_stock_inquiry
 log = logging.getLogger("pickd-stock-reread")
 
 FLAG_KEY = "as400_stock_reread"
-# How long the list PickD hands over is cached: 10 s during 06:00–19:00 NY
-# (History asks before printing), 60 s outside warehouse hours.
+# How long the list PickD hands over is cached: 15 s during 06:00–19:00 NY
+# (History asks before printing; Rafael, 17 Nov 2026: «inmediata»), 60 s outside warehouse hours.
 FLAG_TTL_SEC: float | None = None
 
 
@@ -68,7 +68,7 @@ def flag_ttl_sec(now: datetime | None = None) -> float:
     from door import ny_poll_interval
 
     return ny_poll_interval(
-        10.0, 60.0, override=FLAG_TTL_SEC, env_var="STOCK_REREAD_FLAG_TTL_SEC", now=now
+        15.0, 60.0, override=FLAG_TTL_SEC, env_var="STOCK_REREAD_FLAG_TTL_SEC", now=now
     )
 
 
@@ -110,7 +110,7 @@ def _client(client=None):
 
 
 def _flag(client=None) -> dict:
-    """The `app_flags` row, cached by NY schedule (10 s day / 60 s off-hours). Unreadable is off."""
+    """The `app_flags` row, cached by NY schedule (15 s day / 60 s off-hours). Unreadable is off."""
     now = time.monotonic()
     if _flag_cache["row"] is not None and now - _flag_cache["at"] < flag_ttl_sec():
         return _flag_cache["row"]
