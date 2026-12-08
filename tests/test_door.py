@@ -506,9 +506,12 @@ def test_ny_schedule_intervals(monkeypatch, ny_dt, expected):
     monkeypatch.setattr(auto_scanner, "REREAD_POLL_SEC", None)
 
     utc_dt = ny_dt.astimezone(timezone.utc)
+    # Orders asked from PickD: 10 s by day. The re-read list keeps its 15 s by day
+    # (Rafael, 17 Nov 2026: «inmediata»); both go to 60 s off-hours.
+    reread = 15.0 if expected == 10.0 else expected
     assert door.poll_sec(utc_dt) == expected
-    assert stock_reread.flag_ttl_sec(utc_dt) == expected
-    assert auto_scanner._reread_poll_sec(utc_dt) == expected
+    assert stock_reread.flag_ttl_sec(utc_dt) == reread
+    assert auto_scanner._reread_poll_sec(utc_dt) == reread
 
 
 def test_heartbeat_defaults_to_60s_and_loop_paces_heartbeat(monkeypatch):
