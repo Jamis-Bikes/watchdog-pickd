@@ -59,10 +59,19 @@ from parser import parse_stock_inquiry
 log = logging.getLogger("pickd-stock-reread")
 
 FLAG_KEY = "as400_stock_reread"
-# How long the list PickD hands over is cached. 15 s, not 60: a SKU asked from History before
-# printing the AS400 Sync report goes to the front of the list and should be read at once (Rafael,
-# 17 Nov 2026: «necesito que sea inmediata la respuesta o lo mas cercana a inmediata posible»).
-FLAG_TTL_SEC = float(os.getenv("STOCK_REREAD_FLAG_TTL_SEC", "15"))
+# How long the list PickD hands over is cached: 10 s during 06:00–19:00 NY
+# (History asks before printing), 60 s outside warehouse hours.
+FLAG_TTL_SEC: float | None = None
+
+
+def flag_ttl_sec(now: datetime | None = None) -> float:
+    from door import ny_poll_interval
+
+    return ny_poll_interval(
+        10.0, 60.0, override=FLAG_TTL_SEC, env_var="STOCK_REREAD_FLAG_TTL_SEC", now=now
+    )
+
+
 # A code that fails this many times (mismatch, error) is given up on for the rev:
 # one bad number must not hold the list.
 MAX_TRIES = 2
@@ -101,9 +110,9 @@ def _client(client=None):
 
 
 def _flag(client=None) -> dict:
-    """The `app_flags` row, re-read at most once a minute. Unreadable is off."""
+    """The `app_flags` row, cached by NY schedule (10 s day / 60 s off-hours). Unreadable is off."""
     now = time.monotonic()
-    if _flag_cache["row"] is not None and now - _flag_cache["at"] < FLAG_TTL_SEC:
+    if _flag_cache["row"] is not None and now - _flag_cache["at"] < flag_ttl_sec():
         return _flag_cache["row"]
     row = {}
     try:

@@ -46,6 +46,7 @@ import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import scanned_store
 from parser import canonical_sku, normalize_sku
@@ -60,10 +61,52 @@ def enabled() -> bool:
     return os.getenv("AS400_DOOR", "1") in ("1", "true", "True", "yes")
 
 
-def poll_sec() -> float:
-    """How often requests are picked up. Rafael: today's orders should feel
-    instant; a tap → the order on the board in about this long."""
+NY_TZ = ZoneInfo("America/New_York")
+DAY_START_HOUR = 6
+DAY_END_HOUR = 19
+
+
+def is_daytime_ny(now: datetime | None = None) -> bool:
+    """True from 06:00 inclusive to 19:00 exclusive, New York time."""
+    local = (now or datetime.now(timezone.utc)).astimezone(NY_TZ)
+    return DAY_START_HOUR <= local.hour < DAY_END_HOUR
+
+
+def ny_poll_interval(
+    day_sec: float,
+    offhours_sec: float,
+    *,
+    override: float | None = None,
+    env_var: str | None = None,
+    min_sec: float = 1.0,
+    now: datetime | None = None,
+) -> float:
+    """Return `day_sec` during 06:00–19:00 NY and `offhours_sec` outside, unless overridden."""
+    if override is not None:
+        return float(override)
+    if env_var:
+        raw = os.getenv(env_var)
+        if raw:
+            return max(min_sec, float(raw))
+    return day_sec if is_daytime_ny(now) else offhours_sec
+
+
+def _day_poll_sec() -> float:
     return max(3.0, float(os.getenv("AS400_DOOR_POLL_SEC", "10")))
+
+
+def _offhours_poll_sec() -> float:
+    return max(3.0, float(os.getenv("AS400_DOOR_OFFHOURS_POLL_SEC", "60")))
+
+
+def poll_sec(now: datetime | None = None) -> float:
+    """How often requests are picked up: 10 s during 06:00–19:00 NY, 60 s outside."""
+    return ny_poll_interval(_day_poll_sec(), _offhours_poll_sec(), now=now)
+
+
+def heartbeat_sec() -> float:
+    """How often the watchdog heartbeat row is written (60 s by default)."""
+    return max(10.0, float(os.getenv("AS400_HEARTBEAT_SEC", "60")))
 
 
 def reconcile_sec() -> float:
@@ -818,18 +861,62 @@ _stop = threading.Event()
 _thread: threading.Thread | None = None
 
 
+def _due(last_at: float | None, now_mono: float, interval: float, *, slack: float = 0.0) -> bool:
+    return last_at is None or (now_mono - last_at) >= max(0.0, interval - slack)
+
+
+def _run_loop_tick(client, version: str, state: dict, *, now_mono: float | None = None) -> None:
+    tick_mono = time.monotonic() if now_mono is None else now_mono
+    if _due(state["last_heartbeat"], tick_mono, heartbeat_sec(), slack=0.5):
+        heartbeat(client, version)
+        state["last_heartbeat"] = tick_mono
+    if not state["recovered_once"]:
+        recover_stuck(client)
+        state["recovered_once"] = True
+    poll_requests(client)
+    # Orders asked for from PickD's search: what the scanner did, then
+    # what is waiting. A bad night for the new table must not stop the
+    # captures above, so it fails on its own.
+    try:
+        drain_order_request_events(client)
+        recover_stuck_requests(client)
+        poll_order_requests(client)
+        state["requests_failing"] = False
+    except Exception as e:  # noqa: BLE001
+        # Once per bad run, not every ten seconds.
+        (log.info if state["requests_failing"] else log.warning)(
+            "door: order requests tick failed (%s)", e
+        )
+        state["requests_failing"] = True
+    if _due(state["last_reconcile"], tick_mono, reconcile_sec(), slack=0.5):
+        counts = reconcile(client)
+        if counts["published"]:
+            log.info("door: reconciled — %s", counts)
+        if auto_send():
+            n = auto_request(client)
+            if n:
+                log.info("door: AS400_AUTO_SEND requested %d pending capture(s)", n)
+        state["last_reconcile"] = tick_mono
+
+
 def _loop() -> None:
     from supabase_client import get_client
 
     version = _version()
     client = None
-    last_reconcile = 0.0
+    state = {
+        "last_heartbeat": None,
+        "last_reconcile": None,
+        "recovered_once": False,
+        "requests_failing": False,
+    }
     failures = 0
-    recovered_once = False
-    requests_failing = False
     log.info(
-        "door: open — polling requests every %.0fs, reconciling every %.0fs",
-        poll_sec(),
+        "door: open — polling requests every %.0fs (NY 6–19h) / %.0fs (off-hours), "
+        "heartbeat every %.0fs, reconciling every %.0fs",
+        _day_poll_sec(),
+        _offhours_poll_sec(),
+        heartbeat_sec(),
         reconcile_sec(),
     )
 
@@ -837,34 +924,7 @@ def _loop() -> None:
         try:
             if client is None:
                 client = get_client()
-            heartbeat(client, version)
-            if not recovered_once:
-                recover_stuck(client)
-                recovered_once = True
-            poll_requests(client)
-            # Orders asked for from PickD's search: what the scanner did, then
-            # what is waiting. A bad night for the new table must not stop the
-            # captures above, so it fails on its own.
-            try:
-                drain_order_request_events(client)
-                recover_stuck_requests(client)
-                poll_order_requests(client)
-                requests_failing = False
-            except Exception as e:  # noqa: BLE001
-                # Once per bad run, not every ten seconds.
-                (log.info if requests_failing else log.warning)(
-                    "door: order requests tick failed (%s)", e
-                )
-                requests_failing = True
-            if time.monotonic() - last_reconcile >= reconcile_sec():
-                counts = reconcile(client)
-                if counts["published"]:
-                    log.info("door: reconciled — %s", counts)
-                if auto_send():
-                    n = auto_request(client)
-                    if n:
-                        log.info("door: AS400_AUTO_SEND requested %d pending capture(s)", n)
-                last_reconcile = time.monotonic()
+            _run_loop_tick(client, version, state)
             failures = 0
             delay = poll_sec()
         except Exception as e:  # noqa: BLE001 — the loop outlives any single failure
@@ -875,7 +935,7 @@ def _loop() -> None:
                 "door: tick failed (%s) — next try in %.0fs", e, delay
             )
         # Woken early when the scanner finishes a request, so its result is
-        # written in under a second instead of on the next 10 s tick.
+        # written in under a second instead of on the next tick.
         auto_scanner_events().wait(delay)
         auto_scanner_events().clear()
 

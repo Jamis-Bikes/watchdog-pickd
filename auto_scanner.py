@@ -797,13 +797,17 @@ def _wait_for(action: str) -> float:
     }.get(action, NOT_FOUND_WAIT_SEC)
 
 
-# Cada cuánto mira una espera larga si PickD dejó una lista de relectura nueva.
-# Es también la espera mínima antes de despertar por ella, así una lista que no
-# avanza no convierte el bucle de órdenes en un martilleo contra el AS400: cada
-# código termina en MAX_TRIES y la lista se apaga sola.
-# 15 s (was 30): what History asks before printing is read almost at once (Rafael, 17 Nov 2026:
-# «necesito que sea inmediata la respuesta o lo mas cercana a inmediata posible»).
-REREAD_POLL_SEC = float(os.getenv("SCAN_REREAD_POLL_SEC", "15"))
+# Cada cuánto mira una espera larga si PickD dejó una lista de relectura nueva:
+# 10 s de 6:00 a 19:00 hora NY (casi inmediato en horario de almacén) y 60 s fuera.
+REREAD_POLL_SEC: float | None = None
+
+
+def _reread_poll_sec(now: datetime | None = None) -> float:
+    from door import ny_poll_interval
+
+    return ny_poll_interval(
+        10.0, 60.0, override=REREAD_POLL_SEC, env_var="SCAN_REREAD_POLL_SEC", min_sec=0.1, now=now
+    )
 
 
 def _reread_waiting() -> bool:
@@ -835,16 +839,17 @@ def _interruptible_wait(seconds: float, *, wake_on_request: bool = True) -> None
     durante la espera (las relecturas de las 10:00, 12:00, 2:00 y 3:45) se leía
     hasta 20 min tarde. Ahora la espera mira cada `REREAD_POLL_SEC` y despierta
     en cuanto hay algo que leer."""
+    poll = _reread_poll_sec()
     started = time.monotonic()
     deadline = started + seconds
-    next_look = started + REREAD_POLL_SEC
+    next_look = started + poll
     while not _stop.is_set():
         now = time.monotonic()
         remaining = deadline - now
         if remaining <= 0 or _kick.is_set() or (wake_on_request and _request.is_set()):
             return
         if wake_on_request and now >= next_look:
-            next_look = now + REREAD_POLL_SEC
+            next_look = now + poll
             if _reread_waiting():
                 log.info("auto-scan: PickD left a stock reread list — the wait ends")
                 return
