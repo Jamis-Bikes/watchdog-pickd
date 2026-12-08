@@ -180,8 +180,25 @@ def get_bike_skus() -> set:
     if _bike_skus_cache["skus"] is not None and (now - _bike_skus_cache["at"]) < BIKE_SKUS_TTL_SEC:
         return _bike_skus_cache["skus"]
     client = get_client()
-    result = client.table("sku_metadata").select("sku").eq("is_bike", True).execute()
-    skus = {normalize_sku(row["sku"]) for row in result.data or [] if row.get("sku")}
+    page_size = 1000
+    offset = 0
+    skus = set()
+    while True:
+        result = (
+            client.table("sku_metadata")
+            .select("sku")
+            .eq("is_bike", True)
+            .order("sku")
+            .range(offset, offset + page_size - 1)
+            .execute()
+        )
+        rows = result.data or []
+        for row in rows:
+            if row.get("sku"):
+                skus.add(normalize_sku(row["sku"]))
+        if len(rows) < page_size:
+            break
+        offset += page_size
     _bike_skus_cache["at"] = now
     _bike_skus_cache["skus"] = skus
     return skus
