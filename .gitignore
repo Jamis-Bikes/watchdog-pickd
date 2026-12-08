@@ -3,6 +3,8 @@
 .archived_orders.json
 .scanned_orders.json
 .scanned_orders.json.tmp
+.door_published.json
+.door_published.json.tmp
 # La lista de SKUs apartados que mantiene sku_enrichment: estado local del
 # proceso, no del repo. La de Bay 2 no es la de nadie mas.
 .sku_unknown.json
