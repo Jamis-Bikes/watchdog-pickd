@@ -34,8 +34,10 @@ def _entry(**over):
 
 
 @pytest.fixture(autouse=True)
-def _fresh(monkeypatch):
-    monkeypatch.setattr(door, "_published", {})
+def _fresh(monkeypatch, tmp_path):
+    monkeypatch.setenv("SCANNED_STORE_PATH", str(tmp_path / "scanned.json"))
+    monkeypatch.delenv("DOOR_PUBLISHED_PATH", raising=False)
+    monkeypatch.setattr(door, "_published", None)
     door.sending.clear()
     door.busy.clear()
     monkeypatch.delenv("AS400_HOLD_STALE_DAYS", raising=False)
@@ -214,6 +216,96 @@ def test_a_missing_table_is_said_once_not_walked_across_the_whole_cache(monkeypa
 
     counts = reconcile(client, now=NOW, preview_fn=preview, bike_skus=set())
     assert counts["failed"] == 3 and len(client.calls) == 3  # stopped, did not try all ten
+
+
+def test_reconcile_persists_published_hashes_across_restarts(monkeypatch, tmp_path):
+    monkeypatch.setattr(door.scanned_store, "load", lambda: {"881390": _entry()})
+    client = FakeRpcClient()
+    preview = lambda text: {"items": [{"sku": "033684BR", "qty": 5}], "customer": "X"}  # noqa: E731
+
+    first = reconcile(client, now=NOW, preview_fn=preview, bike_skus=set())
+    assert first["published"] == 1
+    assert (tmp_path / ".door_published.json").exists()
+
+    # Simulate process restart: drop in-memory dict, reload from disk.
+    door._published = None
+    second = reconcile(client, now=NOW, preview_fn=preview, bike_skus=set())
+    assert second["published"] == 0 and second["unchanged"] == 1
+    assert len(client.calls) == 1
+
+
+def test_reconcile_republishes_after_restart_only_when_content_changes(monkeypatch):
+    entry = _entry()
+    monkeypatch.setattr(door.scanned_store, "load", lambda: {"881390": entry})
+    client = FakeRpcClient()
+    preview = lambda text: {"items": [{"sku": "033684BR", "qty": 5}], "customer": text}  # noqa: E731
+
+    reconcile(client, now=NOW, preview_fn=preview, bike_skus=set())
+    door._published = None  # restart
+    entry["raw_text"] = "ORDER INQUIRY UPDATED"
+    changed = reconcile(client, now=NOW, preview_fn=preview, bike_skus=set())
+    assert changed["published"] == 1 and len(client.calls) == 2
+
+
+def test_reconcile_never_republishes_archived_entries(monkeypatch):
+    entry = _entry()
+    monkeypatch.setattr(door.scanned_store, "load", lambda: {"881390": entry})
+    client = FakeRpcClient()
+    preview = lambda text: {"items": [{"sku": "033684BR", "qty": 5}], "customer": "X"}  # noqa: E731
+
+    # Active -> held -> archived transitions once.
+    reconcile(client, now=NOW, preview_fn=preview, bike_skus=set())
+    reconcile(client, now=NOW + timedelta(days=4), preview_fn=preview, bike_skus=set())
+    arch = reconcile(client, now=NOW + timedelta(days=9), preview_fn=preview, bike_skus=set())
+    assert arch["published"] == 1
+    assert [c[1]["p_status"] for c in client.calls] == ["pending", "held", "archived"]
+
+    # Even across restarts and even if bike_skus changes, archived is never republished.
+    door._published = None
+    again = reconcile(
+        client, now=NOW + timedelta(days=10), preview_fn=preview, bike_skus={"033684BR"}
+    )
+    assert again["published"] == 0 and again["skipped"] == 1
+    assert len(client.calls) == 3
+
+
+def test_reconcile_skips_preexisting_archived_entries_without_disk_hash(monkeypatch):
+    old = (NOW - timedelta(days=9)).isoformat()
+    monkeypatch.setattr(door.scanned_store, "load", lambda: {"881390": _entry(scanned_at=old)})
+    client = FakeRpcClient()
+    preview = lambda text: {"items": [{"sku": "033684BR", "qty": 5}], "customer": "X"}  # noqa: E731
+
+    counts = reconcile(client, now=NOW, preview_fn=preview, bike_skus=set())
+    assert counts["published"] == 0 and counts["skipped"] == 1
+    assert client.calls == []
+
+
+def test_corrupt_published_file_recovers_cleanly(monkeypatch, tmp_path):
+    (tmp_path / ".door_published.json").write_text("{not json", encoding="utf-8")
+    monkeypatch.setattr(door.scanned_store, "load", lambda: {"881390": _entry()})
+    client = FakeRpcClient()
+    preview = lambda text: {"items": [{"sku": "033684BR", "qty": 5}], "customer": "X"}  # noqa: E731
+
+    counts = reconcile(client, now=NOW, preview_fn=preview, bike_skus=set())
+    assert counts["published"] == 1
+
+
+def test_send_one_forgets_published_hash(monkeypatch, tmp_path):
+    monkeypatch.setattr(door.scanned_store, "load", lambda: {"881390": _entry()})
+    monkeypatch.setattr(door.scanned_store, "delete", lambda n: None)
+    rpc_client = FakeRpcClient()
+    preview = lambda text: {"items": [{"sku": "033684BR", "qty": 5}], "customer": "X"}  # noqa: E731
+    reconcile(rpc_client, now=NOW, preview_fn=preview, bike_skus=set())
+    assert "881390" in door._ensure_published()
+
+    send_one(
+        FakeTable(),
+        {"order_number": "881390", "raw_text": "X"},
+        send_fn=lambda t, source_name: {"status": "created", "picking_list": {"id": "pl-1"}},
+        now=NOW,
+    )
+    door._published = None
+    assert "881390" not in door._ensure_published()
 
 
 # ── what a pipeline answer means ─────────────────────────────────────────────

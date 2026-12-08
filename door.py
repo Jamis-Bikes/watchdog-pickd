@@ -45,6 +45,7 @@ import subprocess
 import threading
 import time
 from datetime import datetime, timezone
+from pathlib import Path
 
 import scanned_store
 from parser import canonical_sku, normalize_sku
@@ -228,16 +229,73 @@ def _signature(status: str, reason, payload: dict) -> str:
 
 # ── the reconciler ───────────────────────────────────────────────────────────
 
-_published: dict[str, str] = {}  # order_number → last signature sent
+# None = not yet loaded from disk; a dict = in-memory cache synced to disk.
+_published: dict | None = None
+_published_lock = threading.Lock()
+
+
+def _published_path() -> Path:
+    """Persisted next to .scanned_orders.json so hashes survive restarts."""
+    env = os.getenv("DOOR_PUBLISHED_PATH")
+    if env:
+        return Path(env)
+    return scanned_store._path().with_name(".door_published.json")
+
+
+def _load_published() -> dict:
+    p = _published_path()
+    if not p.exists():
+        return {}
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception as e:  # noqa: BLE001
+        log.warning("door: could not read %s (%s) — starting empty", p, e)
+        return {}
+
+
+def _save_published(data: dict) -> None:
+    p = _published_path()
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_suffix(p.suffix + ".tmp")
+        tmp.write_text(json.dumps(data, ensure_ascii=False, sort_keys=True), encoding="utf-8")
+        os.replace(tmp, p)
+    except Exception as e:  # noqa: BLE001
+        log.warning("door: could not write %s (%s)", p, e)
+
+
+def _ensure_published() -> dict:
+    global _published
+    if _published is None:
+        _published = _load_published()
+    return _published
+
+
+def _prev_entry(published: dict, key: str) -> tuple[str | None, str | None]:
+    prev = published.get(key)
+    if isinstance(prev, dict):
+        return prev.get("sig"), prev.get("status")
+    if isinstance(prev, str):
+        return prev, None
+    return None, None
+
+
+def _forget_published(order_number) -> None:
+    key = str(order_number)
+    with _published_lock:
+        published = _ensure_published()
+        if key in published:
+            del published[key]
+            _save_published(published)
 
 
 def reconcile(client, *, now=None, preview_fn=None, bike_skus=None) -> dict:
     """Publish every cached capture whose state or content changed. Idempotent.
 
-    The first run after the table appears publishes everything the cache holds
-    — that is the backfill, and the stale/archive rules mean a cache full of
-    old captures does not flood the door: anything past the archive age lands
-    as `archived`, and 3–8 days as `held:stale`.
+    Published hashes persist next to `.scanned_orders.json` so restarts do not
+    re-publish unchanged captures. Entries already archived (past `archive_days()`)
+    are never republished once archived or if they arrived already archived.
     """
     from pipeline import preview_order
 
@@ -248,42 +306,60 @@ def reconcile(client, *, now=None, preview_fn=None, bike_skus=None) -> dict:
 
         bike_skus = get_bike_skus()
 
+    dirty = False
     counts = {"published": 0, "unchanged": 0, "skipped": 0, "failed": 0}
-    for number, entry in scanned_store.load().items():
-        decision = classify(entry, now)
-        if decision is None:
-            counts["skipped"] += 1
-            continue
-        status, reason = decision
-        try:
-            preview = preview_fn(entry.get("raw_text") or "")
-        except Exception as e:  # noqa: BLE001 — one bad capture must not stop the rest
-            log.warning("door: could not parse cached #%s (%s)", number, e)
-            counts["failed"] += 1
-            continue
-        payload = build_payload(entry, preview, bike_skus)
-        sig = _signature(status, reason, payload)
-        if _published.get(str(number)) == sig:
-            counts["unchanged"] += 1
-            continue
-        try:
-            _publish(client, number, status, reason, payload, sig)
-            counts["published"] += 1
-        except Exception as e:  # noqa: BLE001
-            counts["failed"] += 1
-            log.warning("door: publish #%s failed (%s)", number, e)
-            if counts["failed"] >= 3:
-                # The table isn't there, or the network is. Say it once and
-                # let the next tick try again; do not walk the whole cache
-                # into the same error.
-                log.error(
-                    "door: publishing keeps failing — is the as400_captures migration applied?"
-                )
-                break
+    try:
+        for number, entry in scanned_store.load().items():
+            decision = classify(entry, now)
+            if decision is None:
+                counts["skipped"] += 1
+                continue
+            status, reason = decision
+            key = str(number)
+            with _published_lock:
+                prev_sig, prev_status = _prev_entry(_ensure_published(), key)
+            # An already-archived entry (> archive_days()) must never be republished,
+            # even on a restart or when bike_skus changes its payload hash. Only a
+            # previously non-archived entry transitions once to 'archived'.
+            if status == "archived" and prev_status in (None, "archived"):
+                counts["skipped"] += 1
+                continue
+            try:
+                preview = preview_fn(entry.get("raw_text") or "")
+            except Exception as e:  # noqa: BLE001 — one bad capture must not stop the rest
+                log.warning("door: could not parse cached #%s (%s)", number, e)
+                counts["failed"] += 1
+                continue
+            payload = build_payload(entry, preview, bike_skus)
+            sig = _signature(status, reason, payload)
+            if prev_sig == sig:
+                counts["unchanged"] += 1
+                continue
+            try:
+                _publish(client, number, status, reason, payload, sig, save=False)
+                dirty = True
+                counts["published"] += 1
+            except Exception as e:  # noqa: BLE001
+                counts["failed"] += 1
+                log.warning("door: publish #%s failed (%s)", number, e)
+                if counts["failed"] >= 3:
+                    # The table isn't there, or the network is. Say it once and
+                    # let the next tick try again; do not walk the whole cache
+                    # into the same error.
+                    log.error(
+                        "door: publishing keeps failing — is the as400_captures migration applied?"
+                    )
+                    break
+    finally:
+        if dirty:
+            with _published_lock:
+                _save_published(_ensure_published())
     return counts
 
 
-def _publish(client, number, status: str, reason, payload: dict, sig: str) -> None:
+def _publish(
+    client, number, status: str, reason, payload: dict, sig: str, *, save: bool = True
+) -> None:
     client.rpc(
         "publish_as400_capture",
         {
@@ -293,7 +369,11 @@ def _publish(client, number, status: str, reason, payload: dict, sig: str) -> No
             "p_payload": payload,
         },
     ).execute()
-    _published[str(number)] = sig
+    with _published_lock:
+        published = _ensure_published()
+        published[str(number)] = {"sig": sig, "status": status}
+        if save:
+            _save_published(published)
 
 
 def publish_cached(client, number, *, now=None, preview_fn=None, bike_skus=None) -> bool:
@@ -403,6 +483,7 @@ def send_one(client, row: dict, *, send_fn=None, find_fn=None, now=None) -> dict
                 }
             ).eq("order_number", number).execute()
             scanned_store.delete(number)
+            _forget_published(number)
             log.info("door: sent #%s → %s", number, result.get("status"))
             return {"order_number": number, "action": "sent", "result": result.get("status")}
 
@@ -471,6 +552,7 @@ def recover_stuck(client, *, now=None, find_fn=None, stale_after_sec: float = 12
                 }
             ).eq("order_number", number).execute()
             scanned_store.delete(number)
+            _forget_published(number)
             log.warning("door: #%s was mid-send at restart — it had landed, marked sent", number)
         else:
             client.table("as400_captures").update(
