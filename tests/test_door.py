@@ -9,6 +9,7 @@ the same order twice, never let a bad capture stop the rest.
 """
 
 from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -476,3 +477,125 @@ def test_the_door_is_on_by_default_and_off_is_one_line(monkeypatch):
 def test_auto_send_is_off_until_the_numbers_say_otherwise(monkeypatch):
     monkeypatch.delenv("AS400_AUTO_SEND", raising=False)
     assert door.auto_send() is False
+
+
+# ── NY schedule & heartbeat cadence ──────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    ("ny_dt", "expected"),
+    [
+        (datetime(2026, 12, 8, 5, 59, tzinfo=ZoneInfo("America/New_York")), 60.0),
+        (datetime(2026, 12, 8, 6, 0, tzinfo=ZoneInfo("America/New_York")), 10.0),
+        (datetime(2026, 12, 8, 12, 30, tzinfo=ZoneInfo("America/New_York")), 10.0),
+        (datetime(2026, 12, 8, 18, 59, tzinfo=ZoneInfo("America/New_York")), 10.0),
+        (datetime(2026, 12, 8, 19, 0, tzinfo=ZoneInfo("America/New_York")), 60.0),
+        (datetime(2026, 7, 15, 18, 59, tzinfo=ZoneInfo("America/New_York")), 10.0),  # EDT
+        (datetime(2026, 7, 15, 19, 0, tzinfo=ZoneInfo("America/New_York")), 60.0),
+    ],
+)
+def test_ny_schedule_intervals(monkeypatch, ny_dt, expected):
+    import auto_scanner
+    import stock_reread
+
+    monkeypatch.delenv("AS400_DOOR_POLL_SEC", raising=False)
+    monkeypatch.delenv("AS400_DOOR_OFFHOURS_POLL_SEC", raising=False)
+    monkeypatch.delenv("STOCK_REREAD_FLAG_TTL_SEC", raising=False)
+    monkeypatch.delenv("SCAN_REREAD_POLL_SEC", raising=False)
+    monkeypatch.setattr(stock_reread, "FLAG_TTL_SEC", None)
+    monkeypatch.setattr(auto_scanner, "REREAD_POLL_SEC", None)
+
+    utc_dt = ny_dt.astimezone(timezone.utc)
+    assert door.poll_sec(utc_dt) == expected
+    assert stock_reread.flag_ttl_sec(utc_dt) == expected
+    assert auto_scanner._reread_poll_sec(utc_dt) == expected
+
+
+def test_heartbeat_defaults_to_60s_and_loop_paces_heartbeat(monkeypatch):
+    monkeypatch.delenv("AS400_HEARTBEAT_SEC", raising=False)
+    assert door.heartbeat_sec() == 60.0
+
+    counts = {"hb": 0, "req": 0, "order_req": 0, "reconcile": 0}
+    monkeypatch.setattr(door, "heartbeat", lambda c, v: counts.__setitem__("hb", counts["hb"] + 1))
+    monkeypatch.setattr(door, "recover_stuck", lambda c: 0)
+    monkeypatch.setattr(
+        door, "poll_requests", lambda c: counts.__setitem__("req", counts["req"] + 1) or 0
+    )
+    monkeypatch.setattr(door, "drain_order_request_events", lambda c: 0)
+    monkeypatch.setattr(door, "recover_stuck_requests", lambda c: 0)
+    monkeypatch.setattr(
+        door,
+        "poll_order_requests",
+        lambda c: counts.__setitem__("order_req", counts["order_req"] + 1) or 0,
+    )
+    monkeypatch.setattr(
+        door,
+        "reconcile",
+        lambda c: (
+            counts.__setitem__("reconcile", counts["reconcile"] + 1)
+            or {"published": 0, "unchanged": 0, "skipped": 0, "failed": 0}
+        ),
+    )
+
+    state = {
+        "last_heartbeat": None,
+        "last_reconcile": None,
+        "recovered_once": False,
+        "requests_failing": False,
+    }
+    # Daytime 10s ticks: 7 ticks from t=5 to t=65 -> 7 polls, 2 heartbeats (at 5s and 65s).
+    for t in (5.0, 15.0, 25.0, 35.0, 45.0, 55.0, 65.0):
+        door._run_loop_tick(object(), "v1", state, now_mono=t)
+    assert counts["req"] == 7 and counts["order_req"] == 7
+    assert counts["hb"] == 2 and counts["reconcile"] == 2
+
+    # Off-hours 60s tick with slight timer jitter (59.9s) still sends the heartbeat.
+    door._run_loop_tick(object(), "v1", state, now_mono=124.9)
+    assert counts["hb"] == 3 and counts["reconcile"] == 3
+
+
+def test_stock_reread_flag_cache_honors_ny_ttl(monkeypatch):
+    import stock_reread
+
+    stock_reread._reset_for_tests()
+    monkeypatch.setattr(stock_reread, "FLAG_TTL_SEC", None)
+    monkeypatch.delenv("STOCK_REREAD_FLAG_TTL_SEC", raising=False)
+
+    reads = []
+
+    class _Query:
+        def select(self, *a):
+            return self
+
+        def eq(self, *a):
+            return self
+
+        def limit(self, *a):
+            return self
+
+        def execute(self):
+            reads.append(1)
+            return type("R", (), {"data": [{"enabled": True, "config": {}}]})()
+
+    class _Client:
+        def table(self, name):
+            assert name == "app_flags"
+            return _Query()
+
+    fake_mono = iter([100.0, 105.0, 111.0, 200.0, 220.0, 261.0])
+    monkeypatch.setattr(stock_reread.time, "monotonic", lambda: next(fake_mono))
+
+    # Daytime: 10 s TTL → read at 100, cached at 105, re-read at 111.
+    monkeypatch.setattr(stock_reread, "flag_ttl_sec", lambda now=None: 10.0)
+    stock_reread._flag(_Client())
+    stock_reread._flag(_Client())
+    stock_reread._flag(_Client())
+    assert len(reads) == 2
+
+    # Off-hours: 60 s TTL → read at 200, cached at 220, re-read at 261.
+    stock_reread._reset_for_tests()
+    monkeypatch.setattr(stock_reread, "flag_ttl_sec", lambda now=None: 60.0)
+    stock_reread._flag(_Client())
+    stock_reread._flag(_Client())
+    stock_reread._flag(_Client())
+    assert len(reads) == 4
