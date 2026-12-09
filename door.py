@@ -41,6 +41,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import subprocess
 import threading
 import time
@@ -557,15 +558,16 @@ def send_one(client, row: dict, *, send_fn=None, find_fn=None, now=None) -> dict
         release(number)
 
 
-def poll_requests(client) -> int:
-    rows = (
-        client.table("as400_captures")
-        .select("order_number, raw_text, requested_at")
-        .eq("status", "requested")
-        .order("requested_at")
-        .limit(20)
-        .execute()
-    ).data or []
+def poll_requests(client, *, rows: list[dict] | None = None) -> int:
+    if rows is None:
+        rows = (
+            client.table("as400_captures")
+            .select("order_number, raw_text, requested_at")
+            .eq("status", "requested")
+            .order("requested_at")
+            .limit(20)
+            .execute()
+        ).data or []
     for row in rows:
         send_one(client, row)
     return len(rows)
@@ -658,26 +660,29 @@ def _iso(dt: datetime) -> str:
     return dt.isoformat()
 
 
-def poll_order_requests(client, *, now=None, enqueue_fn=None) -> int:
+def poll_order_requests(
+    client, *, now=None, enqueue_fn=None, rows: list[dict] | None = None
+) -> int:
     """The queue, a person's search first and then oldest first, handed to the scanner.
     Returns how many."""
     import auto_scanner
 
-    now = now or datetime.now(timezone.utc)
     enqueue_fn = enqueue_fn or auto_scanner.set_request_queue
-    since = datetime.fromtimestamp(now.timestamp() - REQUEST_EXPIRE_SEC, tz=timezone.utc)
-    rows = (
-        client.table("as400_order_requests")
-        .select("id, order_number, attempts, started_at, requested_at, purpose")
-        .eq("status", "queued")
-        .gte("requested_at", _iso(since))
-        # A person searching first ('search' > 'as400_check'): PickD's daytime queue can
-        # put dozens of orders here (13 Nov 2026) and nobody at the board waits behind them.
-        .order("purpose", desc=True)
-        .order("requested_at")
-        .limit(20)
-        .execute()
-    ).data or []
+    if rows is None:
+        now = now or datetime.now(timezone.utc)
+        since = datetime.fromtimestamp(now.timestamp() - REQUEST_EXPIRE_SEC, tz=timezone.utc)
+        rows = (
+            client.table("as400_order_requests")
+            .select("id, order_number, attempts, started_at, requested_at, purpose")
+            .eq("status", "queued")
+            .gte("requested_at", _iso(since))
+            # A person searching first ('search' > 'as400_check'): PickD's daytime queue can
+            # put dozens of orders here (13 Nov 2026) and nobody at the board waits behind them.
+            .order("purpose", desc=True)
+            .order("requested_at")
+            .limit(20)
+            .execute()
+        ).data or []
     enqueue_fn(rows)
     return len(rows)
 
@@ -876,7 +881,63 @@ def _due(last_at: float | None, now_mono: float, interval: float, *, slack: floa
     return last_at is None or (now_mono - last_at) >= max(0.0, interval - slack)
 
 
+def _is_missing_rpc_error(exc: Exception) -> bool:
+    """True when `bay2_poll_work` is not deployed yet (PostgREST PGRST202 / HTTP 404)."""
+    code = getattr(exc, "code", None)
+    if code in ("PGRST202", "42883", "404", 404):
+        return True
+    if getattr(exc, "status_code", None) == 404 or getattr(exc, "status", None) == 404:
+        return True
+    resp = getattr(exc, "response", None)
+    if getattr(resp, "status_code", None) == 404:
+        return True
+    msg = str(exc)
+    return (
+        "PGRST202" in msg
+        or "Could not find the function" in msg
+        or "42883" in msg
+        or bool(re.search(r"\b404\b", msg))
+    )
+
+
+def poll_work(client) -> dict | None:
+    """Fetch requested captures, queued order requests, and `as400_stock_reread` in one RPC.
+
+    Returns None when `bay2_poll_work` is missing (PGRST202 / 404) so the loop falls back to
+    the separate queries and the watcher can deploy before or after the migration.
+    """
+    if not hasattr(client, "rpc"):
+        return None
+    try:
+        res = client.rpc("bay2_poll_work", {}).execute()
+    except Exception as exc:  # noqa: BLE001
+        if _is_missing_rpc_error(exc):
+            return None
+        raise
+    data = getattr(res, "data", None)
+    if isinstance(data, list) and len(data) == 1 and isinstance(data[0], dict):
+        data = data[0]
+    if not isinstance(data, dict):
+        raise ValueError(f"bay2_poll_work returned unexpected payload: {type(data).__name__}")
+    return data
+
+
+def _run_order_requests_step(state: dict, fn) -> bool:
+    try:
+        fn()
+        return True
+    except Exception as e:  # noqa: BLE001
+        # Once per bad run, not every ten seconds.
+        (log.info if state["requests_failing"] else log.warning)(
+            "door: order requests tick failed (%s)", e
+        )
+        state["requests_failing"] = True
+        return False
+
+
 def _run_loop_tick(client, version: str, state: dict, *, now_mono: float | None = None) -> None:
+    import stock_reread
+
     tick_mono = time.monotonic() if now_mono is None else now_mono
     if _due(state["last_heartbeat"], tick_mono, heartbeat_sec(), slack=0.5):
         heartbeat(client, version)
@@ -884,23 +945,40 @@ def _run_loop_tick(client, version: str, state: dict, *, now_mono: float | None 
     if not state["recovered_once"]:
         recover_stuck(client)
         state["recovered_once"] = True
-    poll_requests(client)
-    # Orders asked for from PickD's search: what the scanner did, then
-    # what is waiting. A bad night for the new table must not stop the
-    # captures above, so it fails on its own.
-    try:
+
+    # Drain scanner results and recover stuck opening rows BEFORE polling the DB so
+    # bay2_poll_work() never hands back a request this tick already closed or started,
+    # and immediately sees any row recover_stuck_requests just returned to queued.
+    def _drain_and_recover() -> None:
         drain_order_request_events(client)
         if _due(state.get("last_recover_requests"), tick_mono, recover_requests_sec(), slack=0.5):
             recover_stuck_requests(client)
             state["last_recover_requests"] = tick_mono
-        poll_order_requests(client)
-        state["requests_failing"] = False
-    except Exception as e:  # noqa: BLE001
-        # Once per bad run, not every ten seconds.
-        (log.info if state["requests_failing"] else log.warning)(
-            "door: order requests tick failed (%s)", e
-        )
-        state["requests_failing"] = True
+
+    req_ok = _run_order_requests_step(state, _drain_and_recover)
+
+    work = poll_work(client)
+    if work is None:
+        if hasattr(client, "rpc") and not state.get("poll_work_missing"):
+            log.warning("door: bay2_poll_work RPC not available — falling back to separate polls")
+            state["poll_work_missing"] = True
+        poll_requests(client)
+        if _run_order_requests_step(state, lambda: poll_order_requests(client)) and req_ok:
+            state["requests_failing"] = False
+    else:
+        if state.get("poll_work_missing"):
+            log.info("door: bay2_poll_work RPC is active again")
+            state["poll_work_missing"] = False
+        if "stock_reread" in work:
+            stock_reread.seed_flag(work.get("stock_reread"))
+        poll_requests(client, rows=work.get("captures_requested") or [])
+        queued = work.get("order_requests_queued") or []
+        if (
+            _run_order_requests_step(state, lambda: poll_order_requests(client, rows=queued))
+            and req_ok
+        ):
+            state["requests_failing"] = False
+
     if _due(state["last_reconcile"], tick_mono, reconcile_sec(), slack=0.5):
         counts = reconcile(client)
         if counts["published"]:
@@ -923,6 +1001,7 @@ def _loop() -> None:
         "recovered_once": False,
         "requests_failing": False,
         "last_recover_requests": None,
+        "poll_work_missing": False,
     }
     failures = 0
     log.info(

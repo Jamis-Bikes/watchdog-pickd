@@ -41,6 +41,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -94,7 +95,25 @@ SNAPSHOT_KEYS = (
     "vendor_no",
 )
 
-_flag_cache: dict = {"at": 0.0, "row": None}
+_flag_lock = threading.Lock()
+_flag_cache: dict = {"at": 0.0, "row": None, "door_seeded": False}
+
+# Give a door-seeded flag enough slack so timer jitter around the 60 s off-hours
+# poll never triggers an extra `app_flags` GET right before `bay2_poll_work()` lands.
+DOOR_SEEDED_SLACK_SEC = 15.0
+
+
+def seed_flag(row: dict | None, *, now_mono: float | None = None) -> dict:
+    """Store the `as400_stock_reread` row fetched by `door.bay2_poll_work()`.
+
+    `stock_reread` and `auto_scanner` read this cached row instead of hitting
+    `app_flags` on their own 15 s / 60 s schedule.
+    """
+    normalized = dict(row) if isinstance(row, dict) else {}
+    now = time.monotonic() if now_mono is None else now_mono
+    with _flag_lock:
+        _flag_cache.update(at=now, row=normalized, door_seeded=True)
+    return normalized
 
 
 def _now() -> str:
@@ -112,8 +131,13 @@ def _client(client=None):
 def _flag(client=None) -> dict:
     """The `app_flags` row, cached by NY schedule (15 s day / 60 s off-hours). Unreadable is off."""
     now = time.monotonic()
-    if _flag_cache["row"] is not None and now - _flag_cache["at"] < flag_ttl_sec():
-        return _flag_cache["row"]
+    with _flag_lock:
+        if _flag_cache["row"] is not None:
+            ttl = flag_ttl_sec()
+            if _flag_cache.get("door_seeded"):
+                ttl += DOOR_SEEDED_SLACK_SEC
+            if now - _flag_cache["at"] < ttl:
+                return _flag_cache["row"]
     row = {}
     try:
         res = (
@@ -127,12 +151,15 @@ def _flag(client=None) -> dict:
         row = (res.data or [{}])[0] or {}
     except Exception as e:  # noqa: BLE001 — unreadable means off, never on
         log.warning("stock reread: could not read app_flags (%s) — treating as off", e)
-    _flag_cache.update(at=now, row=row)
-    return row
+    with _flag_lock:
+        if _flag_cache["at"] <= now or _flag_cache["row"] is None:
+            _flag_cache.update(at=now, row=row, door_seeded=False)
+        return _flag_cache["row"]
 
 
 def _reset_for_tests() -> None:
-    _flag_cache.update(at=0.0, row=None)
+    with _flag_lock:
+        _flag_cache.update(at=0.0, row=None, door_seeded=False)
 
 
 def config(client=None) -> dict:
