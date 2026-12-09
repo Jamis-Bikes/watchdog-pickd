@@ -492,6 +492,10 @@ def test_auto_send_is_off_until_the_numbers_say_otherwise(monkeypatch):
         (datetime(2026, 12, 8, 19, 0, tzinfo=ZoneInfo("America/New_York")), 60.0),
         (datetime(2026, 7, 15, 18, 59, tzinfo=ZoneInfo("America/New_York")), 10.0),  # EDT
         (datetime(2026, 7, 15, 19, 0, tzinfo=ZoneInfo("America/New_York")), 60.0),
+        # Weekends at the off-hours pace all day (9 Dec 2026).
+        (datetime(2026, 12, 12, 12, 0, tzinfo=ZoneInfo("America/New_York")), 60.0),  # Sat
+        (datetime(2026, 12, 13, 12, 0, tzinfo=ZoneInfo("America/New_York")), 60.0),  # Sun
+        (datetime(2026, 12, 14, 6, 0, tzinfo=ZoneInfo("America/New_York")), 10.0),  # Mon
     ],
 )
 def test_ny_schedule_intervals(monkeypatch, ny_dt, expected):
@@ -518,14 +522,18 @@ def test_heartbeat_defaults_to_60s_and_loop_paces_heartbeat(monkeypatch):
     monkeypatch.delenv("AS400_HEARTBEAT_SEC", raising=False)
     assert door.heartbeat_sec() == 60.0
 
-    counts = {"hb": 0, "req": 0, "order_req": 0, "reconcile": 0}
+    counts = {"hb": 0, "req": 0, "order_req": 0, "reconcile": 0, "recover_req": 0}
     monkeypatch.setattr(door, "heartbeat", lambda c, v: counts.__setitem__("hb", counts["hb"] + 1))
     monkeypatch.setattr(door, "recover_stuck", lambda c: 0)
     monkeypatch.setattr(
         door, "poll_requests", lambda c: counts.__setitem__("req", counts["req"] + 1) or 0
     )
     monkeypatch.setattr(door, "drain_order_request_events", lambda c: 0)
-    monkeypatch.setattr(door, "recover_stuck_requests", lambda c: 0)
+    monkeypatch.setattr(
+        door,
+        "recover_stuck_requests",
+        lambda c: counts.__setitem__("recover_req", counts["recover_req"] + 1) or 0,
+    )
     monkeypatch.setattr(
         door,
         "poll_order_requests",
@@ -555,6 +563,11 @@ def test_heartbeat_defaults_to_60s_and_loop_paces_heartbeat(monkeypatch):
     # Off-hours 60s tick with slight timer jitter (59.9s) still sends the heartbeat.
     door._run_loop_tick(object(), "v1", state, now_mono=124.9)
     assert counts["hb"] == 3 and counts["reconcile"] == 3
+    # Stuck order requests are looked for once, not on every tick (9 Dec 2026)...
+    assert counts["recover_req"] == 1
+    # ...and again after 5 minutes.
+    door._run_loop_tick(object(), "v1", state, now_mono=305.0)
+    assert counts["recover_req"] == 2 and counts["order_req"] == 9
 
 
 def test_stock_reread_flag_cache_honors_ny_ttl(monkeypatch):

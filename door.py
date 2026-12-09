@@ -67,9 +67,12 @@ DAY_END_HOUR = 19
 
 
 def is_daytime_ny(now: datetime | None = None) -> bool:
-    """True from 06:00 inclusive to 19:00 exclusive, New York time."""
+    """True Monday to Friday from 06:00 inclusive to 19:00 exclusive, New York time.
+
+    Weekends run at the off-hours pace (9 Dec 2026): the office does not work them, and
+    every poll is a line of Supabase's API log, which the free plan caps at 1 GB/month."""
     local = (now or datetime.now(timezone.utc)).astimezone(NY_TZ)
-    return DAY_START_HOUR <= local.hour < DAY_END_HOUR
+    return local.weekday() < 5 and DAY_START_HOUR <= local.hour < DAY_END_HOUR
 
 
 def ny_poll_interval(
@@ -81,7 +84,7 @@ def ny_poll_interval(
     min_sec: float = 1.0,
     now: datetime | None = None,
 ) -> float:
-    """Return `day_sec` during 06:00–19:00 NY and `offhours_sec` outside, unless overridden."""
+    """Return `day_sec` Mon–Fri 06:00–19:00 NY and `offhours_sec` outside, unless overridden."""
     if override is not None:
         return float(override)
     if env_var:
@@ -100,8 +103,16 @@ def _offhours_poll_sec() -> float:
 
 
 def poll_sec(now: datetime | None = None) -> float:
-    """How often requests are picked up: 10 s during 06:00–19:00 NY, 60 s outside."""
+    """How often requests are picked up: 10 s Mon–Fri 06:00–19:00 NY, 60 s outside."""
     return ny_poll_interval(_day_poll_sec(), _offhours_poll_sec(), now=now)
+
+
+def recover_requests_sec() -> float:
+    """How often order requests stuck in `opening` are looked for (5 min by default).
+
+    They only get stuck when the process dies mid-capture and are reclaimed after 3 min,
+    so a look every tick (a second GET every 10 s, 9 Dec 2026) bought nothing."""
+    return max(10.0, float(os.getenv("AS400_RECOVER_REQUESTS_SEC", "300")))
 
 
 def heartbeat_sec() -> float:
@@ -879,7 +890,9 @@ def _run_loop_tick(client, version: str, state: dict, *, now_mono: float | None 
     # captures above, so it fails on its own.
     try:
         drain_order_request_events(client)
-        recover_stuck_requests(client)
+        if _due(state.get("last_recover_requests"), tick_mono, recover_requests_sec(), slack=0.5):
+            recover_stuck_requests(client)
+            state["last_recover_requests"] = tick_mono
         poll_order_requests(client)
         state["requests_failing"] = False
     except Exception as e:  # noqa: BLE001
@@ -909,6 +922,7 @@ def _loop() -> None:
         "last_reconcile": None,
         "recovered_once": False,
         "requests_failing": False,
+        "last_recover_requests": None,
     }
     failures = 0
     log.info(
