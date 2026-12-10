@@ -322,7 +322,10 @@ def test_tick_falls_back_when_rpc_missing_and_recovers_when_deployed(monkeypatch
                 "status": "queued",
                 "attempts": 0,
                 "started_at": None,
-                "requested_at": NOW.isoformat(),
+                # The fallback (poll_order_requests without `now`) filters on the REAL
+                # clock: anything older than REQUEST_EXPIRE_SEC is dropped. With the fixed
+                # NOW this test passed on 9 Dec 2026 and failed from the 10th on.
+                "requested_at": datetime.now(timezone.utc).isoformat(),
                 "purpose": "search",
             }
         ],
