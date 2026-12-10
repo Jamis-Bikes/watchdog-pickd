@@ -238,10 +238,10 @@ def source_for(file_name: str) -> str:
     Until 2026-09-08 every order the watcher created said `pdf_import`, so Pickd
     could not tell an AS400 capture from a dropped PDF (only 60 of 179 carried
     an AS400 account to hint at it). The create path is shared by both, so the
-    label is derived from the `file_name` each caller already passes: the Bay 2
-    UI sends `as400_app`, the folder watcher sends `scanned:<n>` when it reuses
-    a cached capture, the door sends `pickd_door:<n>`. A real PDF keeps its
-    file name and its old label. Nothing in Pickd filters on this column.
+    label is derived from the `file_name` each caller passes: the door sends
+    `pickd_door:<n>`. (`as400_app` and `scanned:<n>` came from the Bay 2 UI and
+    the PDF folder watcher, removed on 10 dec 2026; a real PDF kept its file name
+    and the `pdf_import` label.) Nothing in Pickd filters on this column.
     """
     name = str(file_name or "")
     if name.startswith(("as400_app", "scanned:", "pickd_door:")):

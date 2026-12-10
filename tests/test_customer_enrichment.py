@@ -281,72 +281,6 @@ def test_off_without_a_flag_and_the_env_wins(monkeypatch):
     assert ce.enabled(_FakeClient([{"enabled": True, "config": {}}])) is False
 
 
-# ── the expedition ───────────────────────────────────────────────────────────
-
-
-def test_expedition_one_key_one_read_then_home():
-    kept, homes = [], []
-    driver = FakeDriver(["after f4", "after f5"])
-
-    ce.run_expedition(
-        driver,
-        account="6034",
-        keys=("f4", "f5"),
-        menu_options=(),
-        capture_fn=lambda a, s, d: ("entry", "display"),
-        home_fn=lambda d: homes.append(1),
-        page_wait=0,
-        keep=lambda label, classified, after, raw: kept.append((classified, raw)) or True,
-    )
-    assert kept == [
-        ("explore:customer_display", "display"),
-        ("explore:customer:f4", "after f4"),
-        ("explore:customer:f5", "after f5"),
-    ]
-    assert driver.keys == ["f4", "f7", "f5", "f7"]  # the screen's own EXIT before each walk home
-    assert len(homes) == 2  # home after every key
-
-
-def test_expedition_aborts_when_it_cannot_get_home():
-    driver = FakeDriver(["after f4", "where it got lost"])
-    kept = []
-
-    def no_home(_):
-        raise RuntimeError("lost")
-
-    ce.run_expedition(
-        driver,
-        account="6034",
-        keys=("f4", "f5"),
-        menu_options=("6",),
-        capture_fn=lambda a, s, d: ("entry", "display"),
-        home_fn=no_home,
-        page_wait=0,
-        keep=lambda label, classified, after, raw: kept.append((classified, raw)) or True,
-    )
-    assert driver.keys == ["f4", "f7"]  # stopped after the first key
-    assert ("explore:lost", "where it got lost") in kept  # and kept the screen it got lost on
-
-
-def test_a_failed_lookup_keeps_the_screen_it_saw():
-    kept = []
-
-    def fails(a, s, d):
-        raise CustomerScreenMismatch("option 1 did not open Customer Inquiry", screen="THE ENTRY")
-
-    ce.run_expedition(
-        FakeDriver([]),
-        account="6034",
-        keys=("f4",),
-        menu_options=(),
-        capture_fn=fails,
-        home_fn=lambda d: None,
-        page_wait=0,
-        keep=lambda label, classified, after, raw: kept.append((classified, raw)) or True,
-    )
-    assert ("explore:fail:f4", "THE ENTRY") in kept
-
-
 def test_the_90_day_filter_has_no_plus_sign():
     # A `+00:00` travels unencoded, PostgREST reads a space and the query fails.
     seen = {}
@@ -364,11 +298,6 @@ def test_the_90_day_filter_has_no_plus_sign():
     assert "+" not in seen["since"] and seen["since"].endswith("Z")
 
 
-def test_commit_is_not_pressed_by_default():
-    assert "f11" not in ce.EXPLORE_KEYS_DEFAULT
-    assert "9" not in ce.EXPLORE_MENU_DEFAULT and "7" not in ce.EXPLORE_MENU_DEFAULT
-
-
 # ── the wiring into the scanner ──────────────────────────────────────────────
 
 
@@ -383,8 +312,6 @@ def _customer_gap(monkeypatch, *, idle=1e9, queue=None):
     monkeypatch.setattr(auto_scanner, "system_idle_seconds", lambda: idle)
     monkeypatch.setattr(auto_scanner, "hold_awake", lambda: None)
     monkeypatch.setattr(auto_scanner, "let_sleep", lambda: None)
-    monkeypatch.setattr(ce, "explore_if_due", lambda d, client=None: 0)
-    monkeypatch.setattr(ce, "explore_due", lambda client=None: None)
     monkeypatch.setattr(ce, "fetch_queue", lambda client=None: list(queue or []))
     homes, seen = [], []
     monkeypatch.setattr(as400_capture, "return_to_order_search", lambda d: homes.append(1))
@@ -424,16 +351,6 @@ def test_the_customer_gap_yields_to_the_operator(monkeypatch):
     monkeypatch.setattr(ce, "gap_budget_sec", lambda client=None: 300)
     auto_scanner._run_customer_gap()
     assert seen == []
-
-
-def test_the_expedition_also_yields_to_the_operator(monkeypatch):
-    auto_scanner, seen, homes = _customer_gap(monkeypatch, idle=0)
-    monkeypatch.setattr(ce, "enabled", lambda client=None: True)
-    monkeypatch.setattr(ce, "explore_due", lambda client=None: "1")
-    ran = []
-    monkeypatch.setattr(ce, "explore_if_due", lambda d, client=None: ran.append(1))
-    auto_scanner._run_customer_gap()
-    assert ran == [] and homes == []
 
 
 def test_the_entry_form_is_a_known_screen_and_not_on_file_says_so():
@@ -557,19 +474,6 @@ def test_the_operator_taking_over_is_not_the_accounts_fault():
     res = ce.run_customer_step(None, row, capture_fn=taken, client=_FakeClient([]))
     assert res["action"] == "unavailable"
     assert "9981-00" not in ce.load_seen()
-
-
-def test_an_expedition_the_operator_interrupts_is_not_marked_done(monkeypatch):
-    from as400_capture import OperatorTookOver
-
-    monkeypatch.setattr(ce, "explore_due", lambda client=None: "9")
-
-    def interrupted(*a, **k):
-        raise OperatorTookOver("the operator has the Mac")
-
-    monkeypatch.setattr(ce, "run_expedition", interrupted)
-    assert ce.explore_if_due(None) == 0
-    assert not ce._explored_rev_path().exists()
 
 
 def test_a_truncated_email_is_not_an_email():

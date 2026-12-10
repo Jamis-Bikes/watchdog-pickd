@@ -309,24 +309,6 @@ def test_a_catalogue_burst_yields_before_its_next_lookup(monkeypatch):
     assert auto_scanner.gap_state()["reason"] == "an order was asked for in PickD"
 
 
-def test_the_manual_catalogue_run_yields_too(monkeypatch):
-    import sku_enrichment
-
-    monkeypatch.setattr(sku_enrichment, "next_sku", lambda *a, **k: {"sku": "03-3492BL"})
-    auto_scanner._request.set()
-    out = sku_enrichment.run_until_disturbed(
-        None,
-        home_fn=lambda _d: None,
-        idle_fn=lambda: 1e9,
-        update_pending_fn=lambda: False,
-        step_fn=lambda d, row, **kw: {"action": "read", "returned": True},
-    )
-    assert out["stopped"] == "orders requested"
-
-
-# ── la puerta: lo que se escribe ─────────────────────────────────────────────
-
-
 class _Query:
     def __init__(self, db, table):
         self.db, self.table, self.filters = db, table, []

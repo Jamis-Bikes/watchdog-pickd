@@ -30,9 +30,9 @@ was written:
     update can't restart the process between a picking_lists insert and the
     row being marked sent.
 
-The junk rules live here now — ebay, no customer, lost page, stale — because
-until today they only ran when somebody opened the Bay 2 UI (`GET /api/orders`)
-and, once the door replaces that UI, nothing would run them at all.
+The junk rules live here — ebay, no customer, lost page, stale — because until
+8 sep 2026 they only ran when somebody opened the Bay 2 UI (`GET /api/orders`).
+That UI was removed on 10 dec 2026; the door is the only place they run.
 """
 
 from __future__ import annotations  # PEP 563: "dict | None" hints on Python 3.9 (Bay 2 Mac)
@@ -148,7 +148,6 @@ def archive_days() -> float:
 
 
 # Bill-to customers whose orders are never picked here (parts-only channels).
-# Shared with app.py's auto-archive so both sides agree on what junk is.
 JUNK_CUSTOMERS = tuple(
     c.strip()
     for c in os.getenv("AUTO_ARCHIVE_CUSTOMERS", "EBAY PART SALES").split(",")
@@ -161,11 +160,12 @@ def is_junk_customer(customer) -> bool:
     return any(c in norm for c in JUNK_CUSTOMERS)
 
 
-# ── shared with the Bay 2 UI: one send at a time per order ───────────────────
-# Keyed by ORDER NUMBER, not by the UI's card id, because the door has no card
-# id. Without one shared key, a tap in Pickd and a click on Bay 2 at the same
-# moment run two process_order_text calls that both miss in find_existing_order
-# and both create a row — there is no UNIQUE on picking_lists.order_number.
+# ── one send at a time per order ─────────────────────────────────────────────
+# Keyed by ORDER NUMBER. Without it, two sends of the same order at the same
+# moment (it was shared with the Bay 2 UI's Send button until that UI was
+# removed, 10 dec 2026) run two process_order_text calls that both miss in
+# find_existing_order and both create a row — there is no UNIQUE on
+# picking_lists.order_number.
 sending: set[str] = set()
 sending_lock = threading.Lock()
 

@@ -20,8 +20,7 @@ JavaScript-for-Automation process (`scripts/operator_sentinel.js`, ~3 % CPU):
   - **Delete twice within two seconds** — the emergency stop: hands off the
     terminal for `OPERATOR_EMERGENCY_STOP_SEC` (30 s; was 30 min until 3 dic 2026).
 
-Only the AUTOMATED thread is stopped (`as400_capture.mark_automated_thread`): a
-button the operator presses in the Bay 2 UI is the operator, and still works.
+Only the AUTOMATED thread is stopped (`as400_capture.mark_automated_thread`).
 `OPERATOR_SENTINEL=0` switches the watching off.
 """
 
@@ -97,7 +96,7 @@ def hands_off(now: float | None = None) -> bool:
 
 
 def resume() -> None:
-    """Lift an emergency stop (the Bay 2 UI, or a person at the Mac)."""
+    """Lift an emergency stop."""
     with _lock:
         _state["stop_until"] = 0.0
 

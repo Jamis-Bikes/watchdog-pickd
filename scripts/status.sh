@@ -24,7 +24,6 @@ agent() {
     echo "• agent  $label: not installed"
   fi
 }
-agent "com.antigravity.watchdog-pickd"
 agent "com.antigravity.pickd-app"
 
 # Capture app: is something serving the UI?

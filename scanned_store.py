@@ -2,13 +2,12 @@
 scanned_store.py — Local cache of orders the auto-scanner has captured from AS400.
 
 The auto-scanner walks order numbers from a start (e.g. 880112) upward and stores
-each captured order here, WITHOUT sending it to PickD. Sending happens later when a
-trigger arrives: a PDF dropped in the watch folder, or a manual capture in the UI —
-both look the number up here first and reuse the cached AS400 capture.
+each captured order here, WITHOUT sending it to PickD. The door (door.py) publishes
+each entry to PickD and sends it when PickD asks for it.
 
-This file is the hand-off between the two processes (the capture UI writes it, the
-folder watcher reads it), so it lives on disk as a single JSON object keyed by order
-number. Writes are atomic (tmp + os.replace) so a reader never sees a half-written
+It lives on disk as a single JSON object keyed by order number, so it survives a
+restart. (Until 10 dec 2026 it was also the hand-off to the PDF folder watcher and
+the Bay 2 UI, both removed.) Writes are atomic (tmp + os.replace) so a reader never sees a half-written
 file. It is local working state — gitignored, never committed.
 
 Shape:

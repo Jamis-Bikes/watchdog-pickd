@@ -32,3 +32,6 @@ logs/
 .customer_explored.json
 .customer_seen.json.tmp
 .stock_reread.json
+
+# Worktrees de los agentes (.claude/worktrees/<nombre>/)
+.claude/worktrees/
