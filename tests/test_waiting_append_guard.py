@@ -3,8 +3,8 @@ A re-send (same order number) with NEW SKUs must never auto-append into an
 order parked WAITING FOR INVENTORY (is_waiting_inventory = true): waiting
 orders are off-limits for every automatic write, same operator rule as the
 orders the watcher must not touch on its own. The pipeline returns status="waiting_locked"
-without writing anything, and /api/orders/<id>/send surfaces it as a 409 so
-the card stays pending. DB calls are mocked.
+without writing anything (the door keeps the capture unsent). DB calls are
+mocked.
 """
 
 import os
@@ -13,10 +13,7 @@ from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
 
-import app as appmod  # noqa: E402
 import pipeline  # noqa: E402
-
-HDR = {"Host": f"localhost:{appmod.PORT}"}
 
 CAPTURE = """                            O R D E R   I N Q U I R Y
  Order Number: 880092                       Account Number: 0000991 00
@@ -95,29 +92,3 @@ def test_non_waiting_order_still_auto_appends():
 
     assert result["status"] == "appended"
     mock_append.assert_called_once()
-
-
-def test_send_endpoint_returns_409_and_keeps_the_card_pending(tmp_path, monkeypatch):
-    monkeypatch.setattr(appmod, "ARCHIVE_PATH", tmp_path / "arch.json")
-    appmod._archive.clear()
-    appmod._orders.clear()
-    appmod._next_id = 1
-    appmod.app.testing = True
-    client = appmod.app.test_client()
-
-    entry = appmod._add_order(CAPTURE)
-    locked = {
-        "status": "waiting_locked",
-        "order_number": "880092",
-        "customer": "Unknown",
-        "item_count": 0,
-        "needs_correction": False,
-        "picking_list": None,
-        "message": "Order #880092 is WAITING FOR INVENTORY in PickD — 1 new item(s) NOT added automatically (010449).",
-    }
-    with patch("app.process_order_text", return_value=locked):
-        r = client.post(f"/api/orders/{entry['id']}/send", headers=HDR)
-
-    assert r.status_code == 409
-    assert "WAITING" in r.get_json()["error"]
-    assert appmod._orders[entry["id"]]["sent"] is False  # card stays pending

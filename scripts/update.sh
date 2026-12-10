@@ -3,8 +3,8 @@
 # update.sh — Update Watchdog PickD to the latest code with a single command.
 #
 # Pulls the newest commits, refreshes the virtualenv dependencies, and restarts
-# both LaunchAgents (the PDF watcher and the capture app) so the running daemons
-# pick up the new code. Prints staged progress so you can see where it is.
+# the watcher's LaunchAgent so the running daemon picks up the new code. Prints
+# staged progress so you can see where it is.
 #
 #   ./scripts/update.sh            # update the currently checked-out branch
 #   ./scripts/update.sh main       # update a specific branch
@@ -18,7 +18,7 @@ mkdir -p logs
 LOG="$REPO/logs/update.log"
 
 # say: timestamped progress line to both the terminal and logs/update.log, so the
-# state is visible whether update runs in a terminal or detached (the ⟳ button).
+# state is visible whether update runs in a terminal or detached (auto_update).
 say() {
   local line
   line="$(date '+%H:%M:%S')  $*"
@@ -31,7 +31,7 @@ APP_URL="http://127.0.0.1:${APP_PORT}"
 DOMAIN="gui/$(id -u)"
 
 BRANCH="${1:-$(git rev-parse --abbrev-ref HEAD)}"
-say "▶ [1/7] Updating Watchdog PickD on branch '$BRANCH' (repo: $REPO)…"
+say "▶ [1/6] Updating Watchdog PickD on branch '$BRANCH' (repo: $REPO)…"
 
 # 1. Pull the latest code (fast-forward only; aborts if local work would conflict).
 if ! git pull --ff-only origin "$BRANCH"; then
@@ -44,7 +44,7 @@ fi
 # pinned range, and `--upgrade pip` hung with no output on a slow network). We stamp
 # the file's hash after a successful install and skip while it matches.
 # Force a reinstall any time with:  FORCE_DEPS=1 ./scripts/update.sh
-say "▶ [2/7] Checking dependencies…"
+say "▶ [2/6] Checking dependencies…"
 REQ_STAMP="venv/.requirements.sha256"
 req_hash="$(shasum -a 256 requirements.txt | awk '{print $1}')"
 if [ ! -d venv ]; then
@@ -59,16 +59,6 @@ else
   ./venv/bin/python3 -m pip install -r requirements.txt
   echo "$req_hash" >"$REQ_STAMP"
   say "✓ Dependencies up to date."
-fi
-
-# 3. Apply the DB schema the watcher depends on (e.g. picking_lists.source_order_date).
-# Idempotent (ADD COLUMN IF NOT EXISTS) and non-fatal: skips cleanly when
-# SUPABASE_DB_URL is unset, and a DB hiccup must never block the app update.
-say "▶ [3/7] Applying DB schema migrations…"
-if mig_out="$(./venv/bin/python3 migrations.py 2>&1)"; then
-  say "  ${mig_out}"
-else
-  say "⚠ Migration step failed (non-fatal): ${mig_out}"
 fi
 
 # Kill any process still listening on the app port. A stale/hung app.py left on
@@ -116,17 +106,27 @@ restart_agent() {
   say "✓ Restarted $label"
 }
 
-# 4. Restart the PDF watcher.
-say "▶ [4/7] Restarting the PDF watcher…"
-restart_agent "com.antigravity.watchdog-pickd"
+# 3. The PDF folder watcher is gone (10 dec 2026): nobody drops PDFs any more.
+# Its LaunchAgent is taken down and removed once; on later updates it is no
+# longer there and this says so.
+say "▶ [3/6] Removing the old PDF watcher…"
+OLD_PDF_AGENT="$HOME/Library/LaunchAgents/com.antigravity.watchdog-pickd.plist"
+if [ -f "$OLD_PDF_AGENT" ]; then
+  launchctl bootout "$DOMAIN/com.antigravity.watchdog-pickd" 2>/dev/null \
+    || launchctl unload "$OLD_PDF_AGENT" 2>/dev/null || true
+  rm -f "$OLD_PDF_AGENT"
+  say "✓ Removed com.antigravity.watchdog-pickd"
+else
+  say "• com.antigravity.watchdog-pickd already gone"
+fi
 
-# 5. Restart the capture app — freeing the port between stop and start so the new
+# 4. Restart the watcher — freeing the port between stop and start so the new
 # server can actually bind.
-say "▶ [5/7] Restarting the capture app…"
+say "▶ [4/6] Restarting the watcher…"
 restart_agent "com.antigravity.pickd-app" free_port
 
-# 6. Verify the app is really serving the new build.
-say "▶ [6/7] Waiting for the capture app to answer on ${APP_URL} ..."
+# 5. Verify the app is really serving the new build.
+say "▶ [5/6] Waiting for the capture app to answer on ${APP_URL} ..."
 if [ -f "$HOME/Library/LaunchAgents/com.antigravity.pickd-app.plist" ]; then
   up=""
   for i in $(seq 1 60); do
@@ -160,9 +160,9 @@ if [ -f "$HOME/Library/LaunchAgents/com.antigravity.pickd-app.plist" ]; then
   fi
 fi
 
-# 7. Bay 2 is for the watcher and the AS400 only: lid closed keeps working on AC,
+# 6. Bay 2 is for the watcher and the AS400 only: lid closed keeps working on AC,
 # and any other app with a window is quit (scripts/bay2_host.sh). Non-fatal.
-say "▶ [7/7] Bay 2 host: power and apps…"
+say "▶ [6/6] Bay 2 host: power and apps…"
 while IFS= read -r line; do say "  $line"; done < <(./scripts/bay2_host.sh power 2>&1; ./scripts/bay2_host.sh apps 2>&1)
 
 say "✅ Update complete — now on $(git rev-parse --short HEAD) ($BRANCH)."

@@ -1,11 +1,11 @@
 """
 start_pickd.py — Launcher for the autostart LaunchAgent.
 
-Opens the AS400 emulator, starts the PickD capture app (no Terminal window) and
-waits for it to answer. It no longer opens Safari (6 nov 2026): orders are asked
+Opens the AS400 emulator, starts the watcher process (app.py, no Terminal window)
+and waits for it to answer. It no longer opens Safari (6 nov 2026): orders are asked
 from PickD and nobody works on this screen.
 
-Run BY THE VENV PYTHON (the LaunchAgent invokes it the same way the PDF watcher is
+Run BY THE VENV PYTHON (the LaunchAgent invokes it the same way the PDF watcher was
 invoked). Using the venv python — instead of /bin/bash on a .sh — avoids macOS TCC
 "Operation not permitted" when the repo lives inside a protected folder like
 ~/Documents (bash gets blocked there; the venv python already has access).
@@ -24,7 +24,7 @@ URL = f"http://127.0.0.1:{PORT}"
 
 
 def _venv_python() -> str:
-    """The repo's venv python (has flask/dotenv/supabase); fall back to current."""
+    """The repo's venv python (has dotenv/supabase); fall back to current."""
     venv_python = REPO / "venv" / "bin" / "python3"
     return str(venv_python) if venv_python.exists() else sys.executable
 
@@ -77,7 +77,7 @@ def main():
     app_proc = subprocess.Popen([_venv_python(), str(REPO / "app.py")], cwd=str(REPO))
 
     # 3. Wait until the server actually answers (up to ~60s — the app imports
-    # supabase/flask, which can be slow on a cold start).
+    # supabase, which can be slow on a cold start).
     up = False
     for _ in range(120):
         if _server_is_up():

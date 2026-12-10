@@ -1,18 +1,19 @@
 """
-pipeline.py — Core ingestion pipeline shared by the PDF watcher and the AS400 app.
+pipeline.py — Core ingestion pipeline: AS400 order text to a PickD picking list.
 
-Takes already-extracted ORDER TEXT (from a PDF or from an AS400 screen capture),
-parses it and pushes it into Supabase (create / append / reopen / combine),
-applying the same duplicate-detection and needs_correction rules.
+Takes the ORDER TEXT of an AS400 screen capture, parses it and pushes it into
+Supabase (create / append / reopen), applying the same duplicate-detection and
+needs_correction rules. Its only caller is the door (door.py). The PDF folder
+watcher and the Bay 2 web UI that also called it were removed on 10 dec 2026.
 
 This is the single source of truth for "turn order text into a PickD picking list".
 """
 
+import hashlib
 import logging
 import re
 from typing import Optional
 
-from extractor import compute_hash
 from parser import parse_order
 from supabase_client import (
     append_to_order,
@@ -26,8 +27,18 @@ from supabase_client import (
 
 log = logging.getLogger("pickd-pipeline")
 
+
+def compute_hash(text: str) -> str:
+    """SHA-256 of the order text: the duplicate key in `pdf_import_log`.
+
+    Two captures with the exact same text are the same order. (It lived in
+    extractor.py with the PDF reader until that was removed.)
+    """
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
 # Carrier hints in the AS400 'Ship Via' field that map to a shipping class. These
-# are LOCAL-ONLY (used to colour the UI); PickD keeps its own auto-classification.
+# are LOCAL-ONLY (the door's preview); PickD keeps its own auto-classification.
 # Grows with the carriers actually seen in the header — never with guesses. Seen
 # so far: FEDEX, R&L (LTL freight, order 880996), and blank.
 

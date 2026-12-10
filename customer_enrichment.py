@@ -8,22 +8,19 @@ que queremos es lo que dice contact en esta orden». The printed pack slip of
 881753 carries `TELEPHONE (201) 891-5500` and `CONTACT MICHAEL PORRARO-OWNER`;
 ORDER INQUIRY shows neither, and nobody has found the screen that does.
 
-Two jobs, same rules as the SKU queue (sku_enrichment.py), which is the
-precedent this copies on purpose:
+Same rules as the SKU queue (sku_enrichment.py), which is the precedent this
+copies on purpose. The reachable data (docs/customer-enrichment.md): CUSTOMER
+DISPLAY has `Phone No` and `EMAIL Address`. One account at a time, inside the
+scanner's not-found gap, under the same `capture_lock` and operator-idle gate. The
+account on screen must be the one asked for, or nothing is written; and a value
+already in PickD is never overwritten.
 
-  1. The reachable data (docs/customer-enrichment.md): CUSTOMER DISPLAY has
-     `Phone No` and `EMAIL Address`. One account at a time, inside the scanner's
-     not-found gap, under the same `capture_lock` and operator-idle gate. The
-     account on screen must be the one asked for, or nothing is written; and a
-     value already in PickD is never overwritten.
-  2. The expedition: once per `explore_rev`, open every function key CUSTOMER
-     DISPLAY advertises and the read-only menu options nobody has opened (04, 06,
-     10), and keep each screen raw in `as400_screens`. Reading those is how the
-     CONTACT gets found; the code does not guess where it is.
+The expedition that opened every function key and menu option to find the
+CONTACT ran on 29 sep 2026 and was switched off (`config.explore: false`); its
+code was removed on 10 dec 2026 with the rest of what nothing used any more.
 
 Switched on from PickD, not from Bay 2's .env: `app_flags` row
-`as400_customer_enrich` (`enabled`, `config.write`, `config.explore`,
-`config.explore_rev`, `config.explore_account`). An env var, when set, wins —
+`as400_customer_enrich` (`enabled`, `config.write`). An env var, when set, wins —
 `CUSTOMER_ENRICH=0` is the kill switch on the Mac itself.
 """
 
@@ -43,8 +40,6 @@ from as400_capture import (
     CaptureError,
     OperatorTookOver,
     capture_customer_display,
-    enter_menu_option,
-    return_to_order_search,
 )
 from parser import mask_bank_numbers, parse_customer_display
 
@@ -52,18 +47,6 @@ log = logging.getLogger("pickd-customer-enrichment")
 
 FLAG_KEY = "as400_customer_enrich"
 FLAG_TTL_SEC = 60.0
-
-# Every key CUSTOMER DISPLAY advertises except Cmd7 EXIT (the way out, already
-# known) and Cmd11 Commit: «Commit» is the one legend that reads like an action,
-# and a key that commits something in the ERP is not a thing to press to see what
-# happens. ❓ Rafael can add it with `config.explore_keys` once he has looked.
-EXPLORE_KEYS_DEFAULT = ("f1", "f2", "f3", "f4", "f5", "f6", "f10", "f12")
-# 01, 02 and 03 are mapped; 07 changes the terminal and 09 writes; 06 (spool
-# control) and 10 (pick slip UPDATE) were opened once and struck off.
-EXPLORE_MENU_DEFAULT = ("4",)
-# 881753's customer — the one whose printed CONTACT we know, so a screen that
-# carries it is recognisable by the name MICHAEL PORRARO.
-EXPLORE_ACCOUNT_DEFAULT = "6034"
 
 _lock = threading.Lock()
 
@@ -128,11 +111,6 @@ def writes_enabled(client=None) -> bool:
     """E2's switch. Off: the step reads, logs what it would write, and writes nothing."""
     env = _env_bool("CUSTOMER_ENRICH_WRITE")
     return env if env is not None else bool(_config(client).get("write"))
-
-
-def explore_enabled(client=None) -> bool:
-    env = _env_bool("CUSTOMER_EXPLORE")
-    return env if env is not None else bool(_config(client).get("explore"))
 
 
 def gap_budget_sec(client=None) -> float:
@@ -414,152 +392,3 @@ def run_customer_step(driver, row: dict, *, capture_fn=capture_customer_display,
         log.info("customer %s WOULD write: %s", acct, plan)
     remember(key, {"action": action, "plan": plan, "parsed": parsed})
     return {"action": action, "account": acct, "parsed": parsed, "plan": plan}
-
-
-# ── the expedition ───────────────────────────────────────────────────────────
-
-
-def _explored_rev_path() -> Path:
-    return _seen_path().with_name(".customer_explored.json")
-
-
-def explore_due(client=None):
-    """The rev to run, or None. Once per `config.explore_rev`: bumping it in
-    app_flags is how to send the watcher exploring again, without a deploy."""
-    if not explore_enabled(client):
-        return None
-    rev = str(_config(client).get("explore_rev", "1"))
-    try:
-        done = json.loads(_explored_rev_path().read_text(encoding="utf-8")).get("rev")
-    except Exception:  # noqa: BLE001
-        done = None
-    return None if done == rev else rev
-
-
-def run_expedition(
-    driver,
-    *,
-    account=None,
-    keys=None,
-    menu_options=None,
-    capture_fn=capture_customer_display,
-    home_fn=return_to_order_search,
-    page_wait: float = 1.0,
-    keep=None,
-    client=None,
-) -> int:
-    """One key, one read, then home by the verified path — for every key and
-    option. Returns how many screens it kept. Aborts the moment it cannot get
-    home: an expedition may not cost the scanner its next order."""
-    cfg = _config(client)
-    account = str(account or cfg.get("explore_account") or EXPLORE_ACCOUNT_DEFAULT)
-    # None = the configured / default list; an explicit empty tuple = none at all.
-    if keys is None:
-        keys = cfg.get("explore_keys") or EXPLORE_KEYS_DEFAULT
-    if menu_options is None:
-        menu_options = cfg.get("explore_menu") or EXPLORE_MENU_DEFAULT
-    keys, menu_options = tuple(keys), tuple(menu_options)
-    keep = keep or (
-        lambda label, classified, after, raw: keep_screen(label, classified, after, raw, client)
-    )
-    label = f"acct:{account_key(account)}"
-    saved = 0
-
-    def home() -> bool:
-        # The screen's own advertised way out first — every screen seen so far
-        # says Cmd7 EXIT, ACCOUNTS RECEIVABLE INQUIRY says ONLY that — then the
-        # verified walk. On the order search or the menu an extra F7 is harmless:
-        # the walk types 3 again.
-        try:
-            driver.key("f7")
-            time.sleep(page_wait)
-        except OperatorTookOver:
-            raise
-        except Exception as e:  # noqa: BLE001
-            log.debug("customer explore: F7 before home failed (%s)", e)
-        try:
-            home_fn(driver)
-            return True
-        except OperatorTookOver:
-            raise
-        except Exception as e:  # noqa: BLE001
-            # The walk counts its tries, and the extra screens of a sub-page can
-            # spend them with the terminal already home — Bay 2, 29 sep 2026, gave
-            # up «after 3 tries» sitting on the order search. Look before quitting.
-            try:
-                screen = driver.copy_screen()
-            except Exception:  # noqa: BLE001
-                screen = ""
-            from as400_capture import _READY_STATES, classify_screen
-
-            if classify_screen(screen) in _READY_STATES:
-                return True
-            log.warning("customer explore: could not get home (%s) — aborting", e)
-            keep(label, "explore:lost", str(e), screen)
-            return False
-
-    def keep_failure(what, e):
-        screen = getattr(e, "screen", None)
-        if screen:
-            keep(label, f"explore:fail:{what}", str(e), screen)
-
-    for key in keys:
-        try:
-            _, screen = capture_fn(account, "00", driver)
-            if saved == 0 and keep(label, "explore:customer_display", "base", screen):
-                saved += 1
-            driver.key(key)
-            time.sleep(page_wait)
-            if keep(
-                label,
-                f"explore:customer:{key}",
-                f"Cmd{key[1:]} on CUSTOMER DISPLAY",
-                driver.copy_screen(),
-            ):
-                saved += 1
-        except OperatorTookOver:
-            raise  # a person has the Mac: stop here, and do not call it explored
-        except Exception as e:  # noqa: BLE001
-            log.warning("customer explore: %s failed (%s)", key, e)
-            keep_failure(key, e)
-        if not home():
-            return saved
-
-    for option in menu_options:
-        try:
-            screen = enter_menu_option(driver, option, page_wait=page_wait)
-            if keep(
-                label, f"explore:menu:{int(option):02d}", f"{option}+ENTER on the menu", screen
-            ):
-                saved += 1
-        except OperatorTookOver:
-            raise
-        except Exception as e:  # noqa: BLE001
-            log.warning("customer explore: menu %s failed (%s)", option, e)
-            keep_failure(f"menu:{int(option):02d}", e)
-        if not home():
-            return saved
-
-    log.info("customer explore: %d screens kept", saved)
-    return saved
-
-
-def explore_if_due(driver, client=None) -> int:
-    rev = explore_due(client)
-    if rev is None:
-        return 0
-    try:
-        n = run_expedition(driver, client=client)
-    except OperatorTookOver:
-        log.info("customer explore: the operator took the Mac — it runs again next gap")
-        return 0
-    except Exception:  # noqa: BLE001
-        log.exception("customer explore crashed — the scanner carries on")
-        n = 0
-    try:
-        _explored_rev_path().write_text(
-            json.dumps({"rev": rev, "at": _now(), "kept": n}), encoding="utf-8"
-        )
-    except Exception as e:  # noqa: BLE001
-        log.warning("customer explore: could not note the rev (%s)", e)
-    return n

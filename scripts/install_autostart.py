@@ -27,7 +27,7 @@ def main():
     logs = repo / "logs"
     logs.mkdir(exist_ok=True)
 
-    # Always use the repo's venv python (it has flask/dotenv/supabase), regardless of
+    # Always use the repo's venv python (it has dotenv/supabase), regardless of
     # how this installer was invoked. Falls back to the current interpreter.
     venv_python = repo / "venv" / "bin" / "python3"
     python = str(venv_python) if venv_python.exists() else sys.executable
@@ -35,7 +35,7 @@ def main():
     plist_path = Path.home() / "Library" / "LaunchAgents" / f"{LABEL}.plist"
     plist = {
         "Label": LABEL,
-        # Run the launcher with the venv python. Same pattern as the PDF watcher —
+        # Run the launcher with the venv python. Same pattern the PDF watcher used —
         # avoids macOS TCC blocking bash inside ~/Documents, and ensures deps exist.
         "ProgramArguments": [python, str(start_script)],
         "RunAtLoad": True,

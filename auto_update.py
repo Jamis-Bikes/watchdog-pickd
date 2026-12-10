@@ -17,8 +17,8 @@ tenth of a percent of the machine, and less than two AS400 captures. The thread
 sleeps the rest of the time.
 
 So: a thread checks whether `origin/<branch>` moved and, when it is SAFE, runs
-exactly the same `scripts/update.sh` the ⟳ button runs. Nothing new happens on
-update day; the only new thing is who decides to press it.
+exactly the same `scripts/update.sh` a person can run by hand. Nothing new happens
+on update day; the only new thing is who decides to run it.
 
 "When it is safe" is the whole of this file:
 
@@ -26,8 +26,8 @@ update day; the only new thing is who decides to press it.
     that while the terminal is half-way through an order would leave Mocha on an
     unknown screen and lose the capture. It takes `capture_lock` without
     blocking and skips the round if anything holds it.
-  - **Never under the operator's hands.** A restart takes the UI away from
-    whoever is looking at it.
+  - **Never under the operator's hands.** A restart reopens Mocha in front of
+    whoever is using the Mac.
   - **Never over local work.** update.sh pulls `--ff-only`, so a dirty tree or a
     diverged history stops it. That is reported ONCE rather than every five
     minutes for ever.
@@ -161,7 +161,7 @@ def why_not_now(
 
 
 def start_update() -> bool:
-    """Run scripts/update.sh detached, exactly as the ⟳ button does.
+    """Run scripts/update.sh detached, exactly as a person would by hand.
 
     Detached and in a new session because the script restarts this process's own
     LaunchAgent: it has to outlive us.

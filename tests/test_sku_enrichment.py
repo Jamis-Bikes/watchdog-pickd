@@ -626,10 +626,10 @@ def test_the_gap_types_the_next_sku_where_it_stands(monkeypatch):
     """The automatic burst was the slow one, and it is the one with a weekend.
 
     Measured on Bay 2 on 11 sep 2026: ~27 s per SKU going back to the MENU
-    between lookups, against ~7 s on the manual run, which types the next SKU on
-    the search form Cmd7 already left us on. Same rule as
-    `run_until_disturbed`: verified first, optimistic while they come back
-    clean, verified again after anything else.
+    between lookups, against ~7 s on the manual run (removed on 10 dec 2026),
+    which typed the next SKU on the search form Cmd7 already left us on. The
+    rule: verified first, optimistic while they come back clean, verified again
+    after anything else.
     """
     import auto_scanner
 
@@ -1250,147 +1250,6 @@ def _queue(monkeypatch, n):
     monkeypatch.setattr(sku_enrichment, "next_sku", lambda: rows.pop(0) if rows else None)
 
 
-def test_it_keeps_going_while_nobody_touches_the_mac(monkeypatch):
-    _queue(monkeypatch, 5)
-    out = sku_enrichment.run_until_disturbed(
-        None,
-        home_fn=lambda _d: None,
-        idle_fn=lambda: 1e9,
-        kick_fn=lambda: False,
-        update_pending_fn=lambda: False,
-        step_fn=_step_ok,
-    )
-    assert out["read"] == 5
-    assert out["stopped"] == "the queue is empty"
-
-
-def test_zero_idle_at_the_start_does_not_stop_it_before_the_first_lookup(monkeypatch):
-    # The operator just clicked the button, so idle is 0. Reading that as "the
-    # operator is here" is what used to make it do one and stop.
-    _queue(monkeypatch, 3)
-    out = sku_enrichment.run_until_disturbed(
-        None,
-        home_fn=lambda _d: None,
-        idle_fn=lambda: 1e9,
-        kick_fn=lambda: False,
-        update_pending_fn=lambda: False,
-        step_fn=_step_ok,
-    )
-    assert out["read"] == 3
-
-
-def test_a_touch_after_it_started_stops_it(monkeypatch):
-    # Idle that no longer keeps up with our own elapsed time means somebody
-    # touched the machine after we began.
-    _queue(monkeypatch, 10)
-    calls = {"n": 0}
-
-    def idle():
-        calls["n"] += 1
-        return 1e9 if calls["n"] <= 2 else 0.0
-
-    out = sku_enrichment.run_until_disturbed(
-        None,
-        home_fn=lambda _d: None,
-        idle_fn=idle,
-        kick_fn=lambda: False,
-        update_pending_fn=lambda: False,
-        step_fn=_step_ok,
-        grace=0,
-    )
-    assert out["read"] == 2
-    assert out["stopped"] == "the operator is back"
-
-
-def test_get_orders_now_takes_the_terminal_back(monkeypatch):
-    _queue(monkeypatch, 10)
-    kicked = {"v": False}
-
-    def step(driver, row, **_kw):
-        kicked["v"] = True  # the operator presses it while a lookup is running
-        return _step_ok(driver, row)
-
-    out = sku_enrichment.run_until_disturbed(
-        None,
-        home_fn=lambda _d: None,
-        idle_fn=lambda: 1e9,
-        kick_fn=lambda: kicked["v"],
-        update_pending_fn=lambda: False,
-        step_fn=step,
-    )
-    assert out["read"] == 1
-    assert out["stopped"] == "orders requested"
-
-
-def test_it_yields_to_a_pending_deploy(monkeypatch):
-    # The run holds capture_lock and the updater refuses to restart during a
-    # capture — without this it would pin Bay 2 to an old build for hours.
-    _queue(monkeypatch, 10)
-    out = sku_enrichment.run_until_disturbed(
-        None,
-        home_fn=lambda _d: None,
-        idle_fn=lambda: 1e9,
-        kick_fn=lambda: False,
-        update_pending_fn=lambda: True,
-        step_fn=_step_ok,
-    )
-    assert out["read"] == 0
-    assert out["stopped"] == "an update is waiting"
-
-
-def test_it_stops_when_the_as400_goes_away(monkeypatch):
-    _queue(monkeypatch, 10)
-    out = sku_enrichment.run_until_disturbed(
-        None,
-        home_fn=lambda _d: None,
-        idle_fn=lambda: 1e9,
-        kick_fn=lambda: False,
-        update_pending_fn=lambda: False,
-        step_fn=lambda d, r, **_kw: {"action": "unavailable"},
-    )
-    assert out["stopped"] == "the AS400 is not available"
-
-
-def test_the_grace_window_lets_the_operator_walk_away(monkeypatch):
-    # Pressing the button IS being at the Mac: idle is zero at that moment. With
-    # no grace the very next check reads the hand that just clicked and stops,
-    # so the run could never be watched starting — the same trap as having to
-    # type on Bay 2 to learn why Bay 2 is idle.
-    _queue(monkeypatch, 4)
-    out = sku_enrichment.run_until_disturbed(
-        None,
-        home_fn=lambda _d: None,
-        idle_fn=lambda: 0.0,  # a hand on the mouse the whole time
-        kick_fn=lambda: False,
-        update_pending_fn=lambda: False,
-        step_fn=_step_ok,
-        grace=3600,  # …but we are still inside the grace
-    )
-    assert out["read"] == 4
-    assert out["stopped"] == "the queue is empty"
-
-
-def test_without_the_grace_a_hand_on_the_mouse_stops_it_at_once(monkeypatch):
-    _queue(monkeypatch, 4)
-    out = sku_enrichment.run_until_disturbed(
-        None,
-        home_fn=lambda _d: None,
-        idle_fn=lambda: 0.0,
-        kick_fn=lambda: False,
-        update_pending_fn=lambda: False,
-        step_fn=_step_ok,
-        grace=0,
-    )
-    assert out["read"] == 0
-    assert out["stopped"] == "the operator is back"
-
-
-# ── the short hop between lookups ────────────────────────────────────────────
-#
-# Rafael, 11 sep 2026: "no quiero volver a ver que se sale de la busqueda de sku
-# a proposito en vez de seguir con el siguiente en la lista".
-
-
 def test_between_lookups_it_stops_at_the_menu_not_the_order_search():
     # Going home between two SKUs means typing 3 to enter the order search and
     # F7 to leave it again — out of the menu to walk straight back in.
@@ -1413,58 +1272,6 @@ def test_between_lookups_it_stops_at_the_menu_not_the_order_search():
             home=home,
         )
         assert used["went"] == expected
-
-
-def test_the_run_goes_all_the_way_home_once_at_the_end(monkeypatch):
-    _queue(monkeypatch, 3)
-    hops = []
-    home = []
-    out = sku_enrichment.run_until_disturbed(
-        None,
-        idle_fn=lambda: 1e9,
-        kick_fn=lambda: False,
-        update_pending_fn=lambda: False,
-        step_fn=lambda d, r, home="order_search", **kw: (
-            hops.append((home, kw.get("on_search_screen"))) or {"action": "read"}
-        ),
-        home_fn=lambda _d: home.append("order_search"),
-    )
-    assert out["read"] == 3
-    # Never out to the menu and back between lookups: Cmd7 to the search form,
-    # and from the second one on it does not even look before typing.
-    assert hops == [("search", False), ("search", True), ("search", True)]
-    assert home == ["order_search"]  # the long way home, exactly once, at the end
-
-
-def test_one_bad_lookup_drops_it_back_to_the_verified_way(monkeypatch):
-    # A mismatch means we do not know what is on the screen any more, so the
-    # next SKU must not be typed blind.
-    _queue(monkeypatch, 3)
-    hops = []
-    recovered = []
-    actions = iter(["read", "mismatch", "read"])
-    sku_enrichment.run_until_disturbed(
-        None,
-        idle_fn=lambda: 1e9,
-        kick_fn=lambda: False,
-        update_pending_fn=lambda: False,
-        step_fn=lambda d, r, home="order_search", **kw: (
-            hops.append(kw.get("on_search_screen")) or {"action": next(actions)}
-        ),
-        home_fn=lambda _d: recovered.append(1),
-    )
-    # 1st verified, 2nd optimistic (the 1st read fine), 3rd verified again.
-    assert hops == [False, True, False]
-    assert len(recovered) == 2  # once to recover, once at the end
-
-
-# ── the weekend queue: bikes, then parts ─────────────────────────────────────
-#
-# Rafael, 11 sep 2026: "tienes todo el fin de semana para aprovechar al as400,
-# solo el watcher lo está usando". Parts were out of scope while this was about
-# the bike CATALOGUE — a part has no model, size or colour to split — and very
-# much in scope now that the same screen answers what AS400 thinks is on the
-# shelf: parts are 95% of the units in LUDLOW.
 
 
 class _FakeTable:

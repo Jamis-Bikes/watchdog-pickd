@@ -2,9 +2,9 @@
 auto_scanner.py — Continuously capture new AS400 orders into the local scanned cache.
 
 Design (confirmed with the operator, 2026-06-10):
-  - Runs inside the capture-UI process (app.py), the single owner of Mocha, on a
+  - Runs inside the watcher process (app.py), the single owner of Mocha, on a
     background thread. ONE order per step (not a catch-up burst): each captured order
-    is stored immediately so it shows in the UI right away.
+    is stored immediately and the door publishes it to PickD.
   - Pace per step result:
       * captured      → wait FOUND_NEXT_DELAY_SEC (5s), then try the next number.
       * not_found     → the number isn't an order yet. Instead of sleeping twenty
@@ -20,9 +20,9 @@ Design (confirmed with the operator, 2026-06-10):
       * unavailable   → AS400 not connected / not logged in → (re)bootstrap, retry.
   - Pause entirely while the operator is using the computer: if the system has had
     mouse/keyboard input recently (idle < IDLE_THRESHOLD_SEC) we don't scan, so we
-    never fight the human for the keyboard. A manual capture (which holds capture_lock)
+    never fight the human for the keyboard. Anything else holding capture_lock
     also pauses us.
-  - Cache only: captures go to scanned_store; sending happens from the UI.
+  - Cache only: captures go to scanned_store; the door (door.py) sends them.
 
 Only the threaded runner touches macOS/Mocha; `run_scan_step` is pure (injectable
 capture/preview fns) and unit-tested with a fake driver.
@@ -69,7 +69,7 @@ from as400_capture import (
 
 log = logging.getLogger("pickd-auto-scanner")
 
-# Wait after startup before the first capture, so the UI loads first.
+# Wait after startup before the first capture, so the rest of the process is up first.
 SCAN_INITIAL_DELAY_SEC = float(os.getenv("SCAN_INITIAL_DELAY_SEC", "20"))
 # Between two consecutive found orders.
 FOUND_NEXT_DELAY_SEC = float(os.getenv("SCAN_FOUND_DELAY_SEC", "5"))
@@ -166,15 +166,14 @@ CATALOGUE_MAX_WAIT_SEC = float(os.getenv("SCAN_CATALOGUE_MAX_WAIT_SEC", "30"))
 
 # Serializes all AS400/Mocha access between the auto-scanner and manual captures.
 capture_lock = threading.Lock()
-# A manual capture sets this; the loop also pauses on general user activity.
-manual_waiting = threading.Event()
 
 _stop = threading.Event()
 _thread: threading.Thread | None = None
 
-# Manual "get orders now": wakes the loop from any pacing wait AND bypasses the
-# operator-activity gate for one pass (the operator just clicked the button, so
-# the computer is obviously in use). Consumed right before the scan step runs.
+# Wakes the loop from any pacing wait AND bypasses the operator-activity gate for
+# one pass. Bay 2's "get orders now" button set it until the UI was removed (10 dec
+# 2026); session_keeper still sets it after relaunching the session. Consumed right
+# before the scan step runs.
 _kick = threading.Event()
 
 # ── Peticiones de PickD (5 nov 2026, PR 2 de docs/prds/ask-as400-from-search.md) ─
@@ -1008,15 +1007,15 @@ def _run_sku_gap() -> float:
                 let_sleep()
                 log.info("auto-scan: the SKU queue is empty — nothing to look up")
                 return time.monotonic() - started
-            # Optimistic from the second lookup on, exactly like the manual run
-            # (`run_until_disturbed`): Cmd7 lands on the search form with the
+            # Optimistic from the second lookup on, as the manual run did (it was
+            # removed with the Bay 2 UI, 10 dec 2026): Cmd7 lands on the search form with the
             # fields blank, so the next SKU is typed where we stand — no read, no
             # menu, no option 2. This loop was still going back to the MENU
             # between lookups, which is ~27 s per SKU against ~7 s measured on
             # the manual path (11 sep 2026, 03:49–03:51 on Bay 2). The automatic
             # burst is the one with a whole weekend, and it was the slow one.
             #
-            # The rule lives in two loops and must stay the same in both: stay
+            # The rule: stay
             # optimistic while the lookups come back clean, and the moment one
             # does not we no longer know what is on the screen — walk the
             # verified way home and verify the next one.
@@ -1122,7 +1121,7 @@ def _run_customer_gap() -> float:
         driver = _driver_for_sku_step()
 
         def someone_else_first() -> bool:
-            # Checked before the expedition and before EVERY account.
+            # Checked before EVERY account.
             if not ce.enabled():
                 _note_gap("customers: switched off")
                 return True
@@ -1139,13 +1138,6 @@ def _run_customer_gap() -> float:
                 _note_gap("an update is waiting")
                 return True
             return False
-
-        if ce.explore_due() is not None and not someone_else_first():
-            _note_gap("exploring the customer screens")
-            touched = True
-            hold_awake()
-            kept = ce.explore_if_due(driver)
-            _note_gap(f"customers: explored, {kept} screen(s) kept")
 
         deadline = started + ce.gap_budget_sec()
         queue = None
@@ -1515,18 +1507,6 @@ def _paced(action: str, wait: float, gap_spent: float = 0.0) -> float:
             else f"{action}: esperando {wait:.0f}s"
         )
     return wait
-
-
-def trigger_scan_now() -> bool:
-    """Wake the scanner for one immediate pass (operator's "get orders now").
-
-    Returns False when the scanner thread isn't running (AUTO_SCAN off or not
-    started) so the UI can say why nothing will happen.
-    """
-    if not (_thread and _thread.is_alive()):
-        return False
-    _kick.set()
-    return True
 
 
 def start_auto_scanner() -> None:
