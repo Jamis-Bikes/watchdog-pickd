@@ -1,6 +1,16 @@
 # Watchdog PickD
 
-Daemon que monitorea una carpeta (`~/send-to-pickd/`) por archivos PDF de ordenes de compra, extrae el texto con pdfplumber, parsea los datos (numero de orden, cliente, items/SKUs), y los inserta en Supabase como picking lists para la app web de PickD.
+Daemon de la MacBook de Bay 2 que maneja el AS400 (Mocha TN5250) para PickD: captura las órdenes nuevas y las que PickD pide, las publica en `as400_captures` y las envía como picking lists cuando PickD las trae (`door.py`); relee el stock que PickD pide, llena el catálogo de bicis y los teléfonos de los dealers desde el AS400.
+
+> **Sin PDFs ni pantalla propia desde el 10 dic 2026 (decisión de Rafael).** Se quitaron el
+> lector de PDFs (`watcher.py`, `extractor.py`, `pdfplumber`, `watchdog` y su LaunchAgent
+> `com.antigravity.watchdog-pickd`, que `update.sh` desinstala una vez), la web de Bay 2 de
+> `app.py` (Flask: capturar a mano, archivar, Send, Maintenance, el botón ⟳; nadie la abría
+> desde el 6 nov), `maintenance.py` con el backfill de cuentas, `migrations.py` (las 12
+> columnas ya existen en prod y en las migraciones de PickD) y la exploración de pantallas
+> del dealer (apagada desde el 29 sep). Medido antes en prod: 1 PDF en 30 días, ninguna
+> captura manual desde el 4 nov. `app.py` sólo arranca los hilos y responde `/api/version`.
+> Es el paso previo a portar el watcher a Rust (rust-anything).
 
 > **El watcher reinicia solo la sesión del AS400 (11 oct 2026, decisión de Rafael).** Si la sesión del AS400
 > se cae o congela (pantalla de búsqueda vacía, Sign On, o desconexión), `auto_scanner` abre una ventana nueva
@@ -74,8 +84,10 @@ Daemon que monitorea una carpeta (`~/send-to-pickd/`) por archivos PDF de ordene
 
 ## Funcionalidades principales
 
-- Extraccion de texto de PDFs (pdfplumber)
-- Deteccion de duplicados via hash SHA-256
+- Captura de órdenes del AS400: barrido de las nuevas y las que PickD pide (`auto_scanner.py`)
+- La puerta con PickD: publicar capturas, enviar las que se traen, AS400 check (`door.py`)
+- Relectura de stock, catálogo de bicis, números de S/D libres y teléfonos de dealers en los huecos
+- Deteccion de duplicados via hash SHA-256 (`pipeline.compute_hash`, en `pdf_import_log`)
 - Creacion, append y reopen de ordenes (**combinar NO**: es decisión de PickD, con una persona confirmando)
 - Resolucion de SKUs contra inventario (con fuzzy matching)
 - Auto-start via launchd (macOS)
@@ -95,10 +107,11 @@ cp .env.example .env
 # Editar .env con las credenciales de Supabase
 
 # 4. Ejecutar
-python3 watcher.py
+python3 app.py
 ```
 
-El watcher se instala automaticamente como LaunchAgent en macOS (`com.antigravity.watchdog-pickd`).
+En Bay 2 lo arranca el LaunchAgent `com.antigravity.pickd-app` (`scripts/install_autostart.py`
+→ `scripts/start_pickd.py`).
 
 ## La puerta: pickd ve las capturas, Bay 2 ejecuta (8 sep 2026)
 
@@ -106,16 +119,15 @@ Rafael: *«el watcher se encarga de la parte operativa y pickd de la visual»*. 
 cada entrada de la caché en `as400_captures` (migración `20260909030530` de pickd) — parseo,
 ítems con `is_bike` embebido y grafía canónica, texto crudo — para que el Live Board pinte la
 orden FedEx/regular con cliente, pallets, bicis y partes **antes** de que nadie la traiga. «Traer»
-sólo marca `requested`; `door.py` la sondea cada 10 s y envía por `process_order_text`, el mismo
-camino del botón Send. **Nada viaja de pickd a Bay 2**: este Mac está detrás del NAT.
+sólo marca `requested`; `door.py` la sondea cada 10 s y envía por `process_order_text`. **Nada viaja de pickd a Bay 2**: este Mac está detrás del NAT.
 
 Tres decisiones de diseño que no son obvias y hay que respetar al tocarlo:
 - **No se publica desde `run_scan_step`.** Con la tabla ausente PostgREST daría 404 en cada
   captura y el escáner pasaría a una orden cada 5 min. Publica un reconciliador en su hilo,
   idempotente, con backoff — que además es el backfill.
-- **El lock de envío es `door.sending`, por número de orden**, compartido con `/api/orders/<id>/send`.
-  Sin él, «Traer» y el botón de Bay 2 a la vez crearían dos filas (no hay UNIQUE en
-  `order_number`).
+- **El lock de envío es `door.sending`, por número de orden.** Sin él, dos envíos de la
+  misma orden a la vez crearían dos filas (no hay UNIQUE en `order_number`). Hasta el 10 dic
+  2026 lo compartía con el botón Send de Bay 2.
 - **`door.busy` frena `auto_update`**: el envío no toma `capture_lock` y un reinicio a medias
   dejaría la fila en `sending` (se recupera a los 2 min, pero mejor no fabricarlo).
 
@@ -132,7 +144,7 @@ held; 8 días → archived) porque antes sólo corrían cuando alguien abría la
 > clon a mano sin Claude, correr una vez `git config core.hooksPath .githooks`.
 
 `auto_update.py` mira `origin` cada 5 minutos desde Bay 2 y, cuando es seguro, corre el
-mismo `scripts/update.sh` que el botón ⟳. **Pregunta esta máquina; GitHub no llama.**
+mismo `scripts/update.sh` que se corre a mano. **Pregunta esta máquina; GitHub no llama.**
 
 **Lo que cuesta, medido en el repo real:** `git ls-remote` = **0,26 s por sondeo**, casi
 todo espera de red y no CPU, 288 veces al día — menos de una décima de porcentaje de la
@@ -173,21 +185,15 @@ en silencio (el daemon seguiría corriendo con su build viejo; lo delataría
 ./scripts/update.sh main   # o una rama especifica
 ```
 
-Hace `git pull` (fast-forward), reinstala dependencias en el venv, **aplica las
-migraciones de esquema** (`migrations.py`, idempotente) y reinicia los
-LaunchAgents (`com.antigravity.watchdog-pickd` y `com.antigravity.pickd-app`).
-El botón "⟳ Update app" de la UI dispara el mismo script.
+Hace `git pull` (fast-forward), reinstala dependencias en el venv si cambió
+`requirements.txt`, quita el LaunchAgent viejo de PDFs si sigue ahí y reinicia
+`com.antigravity.pickd-app`.
 
-### Migraciones de esquema (`migrations.py`)
-
-El watcher escribe columnas en la tabla compartida `picking_lists` de PickD (ej.
-`source_order_date`). PostgREST **descarta silenciosamente** columnas inexistentes
-en los inserts, así que la columna debe existir o el dato se pierde sin error.
-`migrations.py` aplica el DDL requerido (`ADD COLUMN IF NOT EXISTS`, idempotente)
-vía una conexión directa a Postgres (`SUPABASE_DB_URL`). El service role key NO
-sirve para DDL (PostgREST no expone DDL). Corre en `update.sh` después del `git
-pull`; si `SUPABASE_DB_URL` no está seteada, se omite sin fallar. Coexiste con la
-migración propia de PickD (ambas usan `IF NOT EXISTS`).
+**El esquema es de PickD.** El watcher escribe columnas de tablas de PickD, y
+PostgREST **descarta en silencio** una columna que no existe: toda columna nueva que el
+watcher escriba va antes en una migración de PickD, aplicada en prod antes de mergear
+aquí. (`migrations.py` repetía los `ADD COLUMN IF NOT EXISTS` con `SUPABASE_DB_URL`; se
+quitó el 10 dic 2026.)
 
 ### La clase de envío cuenta BICIS, no unidades (8 sep 2026)
 
@@ -255,48 +261,38 @@ teclea en FedEx Ship Manager es `cuenta sin ceros + sufijo` = `1049500`, y FSM y
 
 Las columnas, los CHECKs, el índice único parcial y el trigger viven en la migración
 `20260826230000_fedex_recipient_key.sql` de Pickd — se aplica en prod **antes** de
-desplegar el watcher. `migrations.py` solo repite los `ADD COLUMN IF NOT EXISTS` por si
-el watcher se actualiza antes que ella.
-
-**Backfill, una sola vez tras actualizar en la MacBook de Bay 2** (donde vive
-`.scanned_orders.json` con el `raw_text` de cada captura):
-
-Desde la UI: **⋯ → Maintenance → Backfill AS400 accounts**, primero *Preview* (no escribe
-nada, muestra los conteos y el detalle por orden) y luego *Apply*. La lógica vive en
-`maintenance.py` (registro `ACTIONS`: cada acción nueva es una entrada ahí y nada más; el
-panel las pinta solo). Por terminal, lo mismo:
-
-```bash
-./venv/bin/python3 scripts/backfill_account_numbers.py          # dry-run, solo imprime
-./venv/bin/python3 scripts/backfill_account_numbers.py --apply
-```
-
-Re-parsea el header de cada orden en caché, busca la fila por `order_number` y rellena
-lo que esté NULL (header crudo, cuenta del cliente, sufijo de la dirección, enlace
-orden → dirección). Es idempotente: una segunda pasada no toca nada.
+desplegar el watcher. (El backfill de cuentas de una sola vez, `maintenance.py`, se corrió
+en septiembre y se quitó el 10 dic 2026.)
 
 ## Estructura
 
 | Archivo | Descripcion |
 |---------|-------------|
-| `watcher.py` | Daemon principal — observa carpeta, orquesta pipeline |
-| `extractor.py` | Extraccion de texto y hash de PDFs |
+| `app.py` | El proceso: arranca escáner, auto-update y puerta; sirve `/api/version` en 127.0.0.1 |
+| `auto_scanner.py` | Hilo que maneja Mocha: barrido, peticiones de PickD y el trabajo de los huecos |
+| `as400_capture.py` | Teclas, lectura y clasificación de pantallas del AS400 |
+| `door.py` | La puerta con PickD: publica capturas, envía, AS400 check, latido |
+| `scanned_store.py` | Caché local de capturas (`.scanned_orders.json`) y cursor del barrido |
+| `session_keeper.py` | Vigila y reinicia la sesión del AS400 |
+| `operator_sentinel.py` | Mouse y parada de emergencia del operario (`scripts/operator_sentinel.js`) |
+| `obstructions.py` | Quita la ventana que tape a Mocha |
+| `stock_reread.py` | Relectura de stock que pide PickD (`app_flags.as400_stock_reread`) |
+| `sku_enrichment.py` | Catálogo de bicis desde STOCK INQUIRY y números de S/D libres |
+| `customer_enrichment.py` | Teléfono y correo del dealer desde CUSTOMER DISPLAY |
+| `as400_explore.py` | Expedición de STOCK INQUIRY al arrancar (`SKU_ENRICH_EXPLORE`) |
 | `parser.py` | Parseo de texto a datos estructurados (orden, cliente, items) |
+| `pipeline.py` | Texto de orden → Supabase (create/append/reopen); lo usa la puerta |
 | `supabase_client.py` | Operaciones contra Supabase (CRUD picking lists, clientes, inventario) |
-| `pipeline.py` | Texto de orden → Supabase (create/append/reopen); lo usan watcher y app |
-| `migrations.py` | DDL idempotente que el watcher necesita (`ADD COLUMN IF NOT EXISTS`) |
-| `maintenance.py` | Acciones de mantenimiento del panel ⋯ → Maintenance (registro `ACTIONS`, dry-run/apply, un lock) |
-| `scripts/backfill_account_numbers.py` | CLI de la acción "Backfill AS400 accounts" (la lógica está en `maintenance.py`) |
+| `auto_update.py` | Un merge a main es el deploy: sondea origin y corre `scripts/update.sh` |
 | `tests/` | Tests del proyecto |
 
 ## Variables de entorno
 
 - `SUPABASE_URL` — URL del proyecto Supabase
 - `SUPABASE_SERVICE_ROLE_KEY` — Service role key (bypass RLS)
-- `PDF_IMPORT_USER_ID` — User ID para asociar imports
-- `WATCH_PATH` — Carpeta a monitorear (default: `./inbox`)
-- `SUPABASE_DB_URL` — Connection string directo a Postgres (URI), solo para aplicar
-  migraciones de esquema en el update. Opcional; si falta, el paso se omite.
+- `PDF_IMPORT_USER_ID` — User ID con el que se crean las picking lists (el nombre es de
+  cuando venían de PDFs)
+- El resto (tiempos del AS400, catálogo, puerta, auto-update) está comentado en `.env.example`.
 
 ## Linting
 
