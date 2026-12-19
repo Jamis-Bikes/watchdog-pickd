@@ -28,7 +28,7 @@ Daemon de la MacBook de Bay 2 que maneja el AS400 (Mocha TN5250) para PickD: cap
 > (`PARKED_MAX_AGE_SEC`). Si por fin abre, entra como cualquier captura y sale de la lista.
 
 > **Una orden pedida desde la búsqueda de PickD se teclea antes que el barrido, sin mover el
-> cursor (5 nov 2026, PR 2 de `docs/prds/ask-as400-from-search.md` en pickd).** El board deja una
+> cursor (5 nov 2026, PR 2 de `docs/prds/ask-as400-from-search.md` en pickd-docs).** El board deja una
 > fila `queued` en `as400_order_requests` (migración `20261105164051` de pickd, aplicada **antes**
 > de mergear esto). `door.py` la lee cada tick (10 s, `AS400_DOOR_POLL_SEC`; sólo las de < 60 min,
 > las demás el board ya las enseña `expired`) y se la pasa a `auto_scanner.set_request_queue`.
@@ -303,5 +303,5 @@ ruff format --check .
 
 ## Skills
 
-Las skills **globales** vienen del plugin `globals@rafael-skills` (marketplace `rafael1599/skills`), declarado en `.claude/settings.json`: Claude Code lo instala solo al abrir el proyecto, también en Claude Code web y en otra máquina. Se invocan como `/globals:<skill>` (p. ej. `/globals:commit-craft`). Tras un push al repo de skills: `claude plugin marketplace update rafael-skills && claude plugin update globals@rafael-skills`. Nunca copiar ni enlazar skills globales a mano (el esquema de symlinks + hook `link-skills.sh` se retiró el 29 ago 2026).
+Las skills **globales** vienen del plugin `globals@rafael-skills` (marketplace `RAFAEL-TOOLS/skills`), declarado en `.claude/settings.json`: Claude Code lo instala solo al abrir el proyecto, también en Claude Code web y en otra máquina. Se invocan como `/globals:<skill>` (p. ej. `/globals:commit-craft`). Tras un push al repo de skills: `claude plugin marketplace update rafael-skills && claude plugin update globals@rafael-skills`. Nunca copiar ni enlazar skills globales a mano (el esquema de symlinks + hook `link-skills.sh` se retiró el 29 ago 2026).
 
