@@ -506,15 +506,15 @@ def test_door_seeded_flag_survives_offhours_jitter_and_falls_back_when_stale(mon
                 name,
             )
 
-    monkeypatch.setattr(stock_reread, "flag_ttl_sec", lambda now=None: 60.0)
-    fake_mono = iter([100.0, 162.0, 176.0])
+    monkeypatch.setattr(stock_reread, "flag_ttl_sec", lambda now=None: 300.0)
+    fake_mono = iter([100.0, 402.0, 416.0])
     monkeypatch.setattr(stock_reread.time, "monotonic", lambda: next(fake_mono))
 
     stock_reread.seed_flag({"enabled": True, "config": {"rev": "r1", "skus": ["03-4035BL"]}})
-    # A los 62 s (ligero jitter sobre el tick nocturno de 60 s): sigue usando la caché de la puerta.
+    # A los 302 s (ligero jitter sobre el tick nocturno de 300 s): sigue usando la caché de la puerta.
     assert stock_reread._flag(_FlagClient())["enabled"] is True
     assert reads == []
-    # A los 76 s (> 60 + 15 s): la puerta dejó de correr y recupera leyendo app_flags.
+    # A los 316 s (> 300 + 15 s): la puerta dejó de correr y recupera leyendo app_flags.
     assert stock_reread._flag(_FlagClient())["enabled"] is False
     assert len(reads) == 1
 

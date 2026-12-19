@@ -797,7 +797,7 @@ def _wait_for(action: str) -> float:
 
 
 # Cada cuánto mira una espera larga si PickD dejó una lista de relectura nueva:
-# 15 s de 6:00 a 19:00 hora NY (Rafael, 17 nov 2026: «inmediata») y 60 s fuera.
+# 15 s de 6:00 a 19:00 hora NY (Rafael, 17 nov 2026: «inmediata») y 300 s fuera.
 REREAD_POLL_SEC: float | None = None
 
 
@@ -805,13 +805,13 @@ def _reread_poll_sec(now: datetime | None = None) -> float:
     from door import ny_poll_interval
 
     return ny_poll_interval(
-        15.0, 60.0, override=REREAD_POLL_SEC, env_var="SCAN_REREAD_POLL_SEC", min_sec=0.1, now=now
+        15.0, 300.0, override=REREAD_POLL_SEC, env_var="SCAN_REREAD_POLL_SEC", min_sec=0.1, now=now
     )
 
 
 def _reread_waiting() -> bool:
     """¿Hay códigos de la lista de relectura de PickD sin leer? La fila se lee
-    con la caché de `stock_reread` (60 s), no en cada vuelta."""
+    con la caché de `stock_reread` (15 o 300 s), no en cada vuelta."""
     try:
         import stock_reread
 

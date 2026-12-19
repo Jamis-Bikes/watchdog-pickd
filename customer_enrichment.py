@@ -46,7 +46,6 @@ from parser import mask_bank_numbers, parse_customer_display
 log = logging.getLogger("pickd-customer-enrichment")
 
 FLAG_KEY = "as400_customer_enrich"
-FLAG_TTL_SEC = 60.0
 
 _lock = threading.Lock()
 
@@ -68,10 +67,12 @@ _flag_cache: dict = {"at": 0.0, "row": None}
 
 
 def _flag(client=None) -> dict:
-    """The `app_flags` row, re-read at most once a minute. No row, or no way to
+    """The `app_flags` row, cached for 60 s by day and 300 s outside. No row, or no way to
     read it, is OFF: a feature that drives the terminal starts only when asked."""
+    from door import ny_poll_interval
+
     now = time.monotonic()
-    if _flag_cache["row"] is not None and now - _flag_cache["at"] < FLAG_TTL_SEC:
+    if _flag_cache["row"] is not None and now - _flag_cache["at"] < ny_poll_interval(60, 300):
         return _flag_cache["row"]
     row = {}
     try:

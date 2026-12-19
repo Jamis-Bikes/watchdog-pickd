@@ -61,7 +61,7 @@ log = logging.getLogger("pickd-stock-reread")
 
 FLAG_KEY = "as400_stock_reread"
 # How long the list PickD hands over is cached: 15 s during 06:00–19:00 NY
-# (History asks before printing; Rafael, 17 Nov 2026: «inmediata»), 60 s outside warehouse hours.
+# (History asks before printing; Rafael, 17 Nov 2026: «inmediata»), 300 s outside warehouse hours.
 FLAG_TTL_SEC: float | None = None
 
 
@@ -69,7 +69,7 @@ def flag_ttl_sec(now: datetime | None = None) -> float:
     from door import ny_poll_interval
 
     return ny_poll_interval(
-        15.0, 60.0, override=FLAG_TTL_SEC, env_var="STOCK_REREAD_FLAG_TTL_SEC", now=now
+        15.0, 300.0, override=FLAG_TTL_SEC, env_var="STOCK_REREAD_FLAG_TTL_SEC", now=now
     )
 
 
@@ -98,7 +98,7 @@ SNAPSHOT_KEYS = (
 _flag_lock = threading.Lock()
 _flag_cache: dict = {"at": 0.0, "row": None, "door_seeded": False}
 
-# Give a door-seeded flag enough slack so timer jitter around the 60 s off-hours
+# Give a door-seeded flag enough slack so timer jitter around the 300 s off-hours
 # poll never triggers an extra `app_flags` GET right before `bay2_poll_work()` lands.
 DOOR_SEEDED_SLACK_SEC = 15.0
 
@@ -107,7 +107,7 @@ def seed_flag(row: dict | None, *, now_mono: float | None = None) -> dict:
     """Store the `as400_stock_reread` row fetched by `door.bay2_poll_work()`.
 
     `stock_reread` and `auto_scanner` read this cached row instead of hitting
-    `app_flags` on their own 15 s / 60 s schedule.
+    `app_flags` on their own 15 s / 300 s schedule.
     """
     normalized = dict(row) if isinstance(row, dict) else {}
     now = time.monotonic() if now_mono is None else now_mono
@@ -129,7 +129,7 @@ def _client(client=None):
 
 
 def _flag(client=None) -> dict:
-    """The `app_flags` row, cached by NY schedule (15 s day / 60 s off-hours). Unreadable is off."""
+    """The `app_flags` row, cached by NY schedule (15 s day / 300 s off-hours). Unreadable is off."""
     now = time.monotonic()
     with _flag_lock:
         if _flag_cache["row"] is not None:

@@ -30,7 +30,7 @@ Daemon de la MacBook de Bay 2 que maneja el AS400 (Mocha TN5250) para PickD: cap
 > **Una orden pedida desde la búsqueda de PickD se teclea antes que el barrido, sin mover el
 > cursor (5 nov 2026, PR 2 de `docs/prds/ask-as400-from-search.md` en pickd-docs).** El board deja una
 > fila `queued` en `as400_order_requests` (migración `20261105164051` de pickd, aplicada **antes**
-> de mergear esto). `door.py` la lee cada tick (10 s, `AS400_DOOR_POLL_SEC`; sólo las de < 60 min,
+> de mergear esto). `door.py` la lee cada tick (10 s de día, 300 s fuera; sólo las de < 60 min,
 > las demás el board ya las enseña `expired`) y se la pasa a `auto_scanner.set_request_queue`.
 > El bucle, tras la compuerta del operario y `capture_lock`, llama a `serve_request` en vez de
 > `run_scan_step`. El escáner no toca la BD: deja eventos (`started`, `result`) que la puerta
@@ -119,7 +119,7 @@ Rafael: *«el watcher se encarga de la parte operativa y pickd de la visual»*. 
 cada entrada de la caché en `as400_captures` (migración `20260909030530` de pickd) — parseo,
 ítems con `is_bike` embebido y grafía canónica, texto crudo — para que el Live Board pinte la
 orden FedEx/regular con cliente, pallets, bicis y partes **antes** de que nadie la traiga. «Traer»
-sólo marca `requested`; `door.py` la sondea cada 10 s y envía por `process_order_text`. **Nada viaja de pickd a Bay 2**: este Mac está detrás del NAT.
+sólo marca `requested`; `door.py` la sondea cada 10 s de lunes a viernes de 06 a 19 h NY y cada 300 s fuera. El latido y la reconciliación pasan de 60 a 300 s en ese mismo horario nocturno y de fin de semana. La puerta envía por `process_order_text`. **Nada viaja de pickd a Bay 2**: este Mac está detrás del NAT.
 
 Tres decisiones de diseño que no son obvias y hay que respetar al tocarlo:
 - **No se publica desde `run_scan_step`.** Con la tabla ausente PostgREST daría 404 en cada
