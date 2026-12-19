@@ -485,16 +485,16 @@ def test_auto_send_is_off_until_the_numbers_say_otherwise(monkeypatch):
 @pytest.mark.parametrize(
     ("ny_dt", "expected"),
     [
-        (datetime(2026, 12, 8, 5, 59, tzinfo=ZoneInfo("America/New_York")), 60.0),
+        (datetime(2026, 12, 8, 5, 59, tzinfo=ZoneInfo("America/New_York")), 300.0),
         (datetime(2026, 12, 8, 6, 0, tzinfo=ZoneInfo("America/New_York")), 10.0),
         (datetime(2026, 12, 8, 12, 30, tzinfo=ZoneInfo("America/New_York")), 10.0),
         (datetime(2026, 12, 8, 18, 59, tzinfo=ZoneInfo("America/New_York")), 10.0),
-        (datetime(2026, 12, 8, 19, 0, tzinfo=ZoneInfo("America/New_York")), 60.0),
+        (datetime(2026, 12, 8, 19, 0, tzinfo=ZoneInfo("America/New_York")), 300.0),
         (datetime(2026, 7, 15, 18, 59, tzinfo=ZoneInfo("America/New_York")), 10.0),  # EDT
-        (datetime(2026, 7, 15, 19, 0, tzinfo=ZoneInfo("America/New_York")), 60.0),
+        (datetime(2026, 7, 15, 19, 0, tzinfo=ZoneInfo("America/New_York")), 300.0),
         # Weekends at the off-hours pace all day (9 Dec 2026).
-        (datetime(2026, 12, 12, 12, 0, tzinfo=ZoneInfo("America/New_York")), 60.0),  # Sat
-        (datetime(2026, 12, 13, 12, 0, tzinfo=ZoneInfo("America/New_York")), 60.0),  # Sun
+        (datetime(2026, 12, 12, 12, 0, tzinfo=ZoneInfo("America/New_York")), 300.0),  # Sat
+        (datetime(2026, 12, 13, 12, 0, tzinfo=ZoneInfo("America/New_York")), 300.0),  # Sun
         (datetime(2026, 12, 14, 6, 0, tzinfo=ZoneInfo("America/New_York")), 10.0),  # Mon
     ],
 )
@@ -511,8 +511,11 @@ def test_ny_schedule_intervals(monkeypatch, ny_dt, expected):
 
     utc_dt = ny_dt.astimezone(timezone.utc)
     # Orders asked from PickD: 10 s by day. The re-read list keeps its 15 s by day
-    # (Rafael, 17 Nov 2026: «inmediata»); both go to 60 s off-hours.
+    # (Rafael, 17 Nov 2026: «inmediata»); both go to 300 s off-hours.
     reread = 15.0 if expected == 10.0 else expected
+    for key in ("AS400_HEARTBEAT_SEC", "AS400_HEARTBEAT_OFFHOURS_SEC", "AS400_DOOR_RECONCILE_SEC"):
+        monkeypatch.delenv(key, raising=False)
+    assert door.heartbeat_sec(utc_dt) == door.reconcile_sec(utc_dt) == (60 if expected == 10 else 300)
     assert door.poll_sec(utc_dt) == expected
     assert stock_reread.flag_ttl_sec(utc_dt) == reread
     assert auto_scanner._reread_poll_sec(utc_dt) == reread
@@ -520,6 +523,7 @@ def test_ny_schedule_intervals(monkeypatch, ny_dt, expected):
 
 def test_heartbeat_defaults_to_60s_and_loop_paces_heartbeat(monkeypatch):
     monkeypatch.delenv("AS400_HEARTBEAT_SEC", raising=False)
+    monkeypatch.setattr(door, "is_daytime_ny", lambda now=None: True)
     assert door.heartbeat_sec() == 60.0
 
     counts = {"hb": 0, "req": 0, "order_req": 0, "reconcile": 0, "recover_req": 0}
@@ -560,7 +564,7 @@ def test_heartbeat_defaults_to_60s_and_loop_paces_heartbeat(monkeypatch):
     assert counts["req"] == 7 and counts["order_req"] == 7
     assert counts["hb"] == 2 and counts["reconcile"] == 2
 
-    # Off-hours 60s tick with slight timer jitter (59.9s) still sends the heartbeat.
+    # Daytime 60s tick with slight timer jitter (59.9s) still sends the heartbeat.
     door._run_loop_tick(object(), "v1", state, now_mono=124.9)
     assert counts["hb"] == 3 and counts["reconcile"] == 3
     # Stuck order requests are looked for once, not on every tick (9 Dec 2026)...
@@ -598,7 +602,7 @@ def test_stock_reread_flag_cache_honors_ny_ttl(monkeypatch):
             assert name == "app_flags"
             return _Query()
 
-    fake_mono = iter([100.0, 105.0, 111.0, 200.0, 220.0, 261.0])
+    fake_mono = iter([100.0, 105.0, 111.0, 200.0, 220.0, 501.0])
     monkeypatch.setattr(stock_reread.time, "monotonic", lambda: next(fake_mono))
 
     # Daytime: 10 s TTL → read at 100, cached at 105, re-read at 111.
@@ -608,10 +612,24 @@ def test_stock_reread_flag_cache_honors_ny_ttl(monkeypatch):
     stock_reread._flag(_Client())
     assert len(reads) == 2
 
-    # Off-hours: 60 s TTL → read at 200, cached at 220, re-read at 261.
+    # Off-hours: 300 s TTL → read at 200, cached at 220, re-read at 501.
     stock_reread._reset_for_tests()
-    monkeypatch.setattr(stock_reread, "flag_ttl_sec", lambda now=None: 60.0)
+    monkeypatch.setattr(stock_reread, "flag_ttl_sec", lambda now=None: 300.0)
     stock_reread._flag(_Client())
     stock_reread._flag(_Client())
     stock_reread._flag(_Client())
     assert len(reads) == 4
+
+
+def test_heartbeat_override_precedence(monkeypatch):
+    monkeypatch.delenv("AS400_HEARTBEAT_SEC", raising=False)
+    monkeypatch.setenv("AS400_HEARTBEAT_OFFHOURS_SEC", "240")
+    weekend = datetime(2026, 12, 19, 17, tzinfo=timezone.utc)
+    assert door.heartbeat_sec(weekend) == 240
+    monkeypatch.setenv("AS400_HEARTBEAT_SEC", "45")
+    assert door.heartbeat_sec(weekend) == 45
+
+
+def test_door_wakes_at_daytime_boundary():
+    assert door._until_open(300, datetime(2026, 12, 18, 10, 59, tzinfo=timezone.utc)) == 60
+    assert door._until_open(300, datetime(2026, 12, 19, 10, 59, tzinfo=timezone.utc)) == 300

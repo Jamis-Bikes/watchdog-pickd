@@ -100,12 +100,21 @@ def _day_poll_sec() -> float:
 
 
 def _offhours_poll_sec() -> float:
-    return max(3.0, float(os.getenv("AS400_DOOR_OFFHOURS_POLL_SEC", "60")))
+    return max(3.0, float(os.getenv("AS400_DOOR_OFFHOURS_POLL_SEC", "300")))
 
 
 def poll_sec(now: datetime | None = None) -> float:
-    """How often requests are picked up: 10 s Mon–Fri 06:00–19:00 NY, 60 s outside."""
+    """How often requests are picked up: 10 s Mon–Fri 06:00–19:00 NY, 300 s outside."""
     return ny_poll_interval(_day_poll_sec(), _offhours_poll_sec(), now=now)
+
+
+def _until_open(delay: float, now: datetime | None = None) -> float:
+    """Wake at 06:00 NY before the daytime heartbeat timeout takes effect."""
+    local = (now or datetime.now(timezone.utc)).astimezone(NY_TZ)
+    if local.weekday() < 5 and local.hour < DAY_START_HOUR:
+        opening = local.replace(hour=DAY_START_HOUR, minute=0, second=0, microsecond=0)
+        return min(delay, (opening - local).total_seconds())
+    return delay
 
 
 def recover_requests_sec() -> float:
@@ -116,15 +125,17 @@ def recover_requests_sec() -> float:
     return max(10.0, float(os.getenv("AS400_RECOVER_REQUESTS_SEC", "300")))
 
 
-def heartbeat_sec() -> float:
-    """How often the watchdog heartbeat row is written (60 s by default)."""
-    return max(10.0, float(os.getenv("AS400_HEARTBEAT_SEC", "60")))
+def heartbeat_sec(now: datetime | None = None) -> float:
+    """Beat every 60 s by day, 300 s otherwise. AS400_HEARTBEAT_SEC overrides both."""
+    if os.getenv("AS400_HEARTBEAT_SEC"):
+        return max(10.0, float(os.environ["AS400_HEARTBEAT_SEC"]))
+    outside = max(10.0, float(os.getenv("AS400_HEARTBEAT_OFFHOURS_SEC", "300")))
+    return ny_poll_interval(60, outside, now=now)
 
 
-def reconcile_sec() -> float:
-    """How often the cache is re-published. Nothing here is urgent — the scan
-    loop adds one order at a time — so a minute keeps the RPC traffic small."""
-    return max(15.0, float(os.getenv("AS400_DOOR_RECONCILE_SEC", "60")))
+def reconcile_sec(now: datetime | None = None) -> float:
+    """Check for changed captures every minute by day and every five minutes otherwise."""
+    return ny_poll_interval(60, 300, env_var="AS400_DOOR_RECONCILE_SEC", min_sec=15, now=now)
 
 
 def auto_send() -> bool:
@@ -1019,7 +1030,7 @@ def _loop() -> None:
                 client = get_client()
             _run_loop_tick(client, version, state)
             failures = 0
-            delay = poll_sec()
+            delay = _until_open(poll_sec())
         except Exception as e:  # noqa: BLE001 — the loop outlives any single failure
             failures += 1
             # Back off, and say it at ERROR only once it stops looking like a blip.
