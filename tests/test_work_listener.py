@@ -275,8 +275,11 @@ def test_reconnect_backoff_grows_to_60s_and_resets_after_success():
     wakes: list[bool] = []
     listener_ref: list[WorkListener] = []
     calls = {"n": 0}
+    mono = {"t": 0.0}
 
     def notifies_drop(*, timeout=None, stop_after=None):
+        # Connection stayed up long enough (>= 60 s) before dropping.
+        mono["t"] += 65.0
         raise ConnectionError("socket dropped")
 
     def connect_fn(url, cert):
@@ -292,7 +295,7 @@ def test_reconnect_backoff_grows_to_60s_and_resets_after_success():
         cert_path=work_listener.DEFAULT_CA_CERT_PATH,
         connect_fn=connect_fn,
         now_fn=lambda: DAY_UTC,
-        monotonic_fn=lambda: 0.0,
+        monotonic_fn=lambda: mono["t"],
         wait_fn=lambda d: waits.append(d),
         on_wake=lambda: wakes.append(listener_ref[0].listening()),
     )
@@ -304,6 +307,35 @@ def test_reconnect_backoff_grows_to_60s_and_resets_after_success():
     # Cycle 9: woke on LISTEN (True) and woke on drop (False).
     assert wakes == [True, False]
     assert listener.listening() is False
+
+
+def test_immediate_drop_after_listen_grows_backoff_until_connection_lasts():
+    waits: list[float] = []
+    mono = {"t": 0.0}
+    calls = {"n": 0}
+
+    def notifies_drop(*, timeout=None, stop_after=None):
+        calls["n"] += 1
+        # Cycles 1..8 drop 1 s after LISTEN; cycle 9 survives 65 s.
+        mono["t"] += 65.0 if calls["n"] == 9 else 1.0
+        raise ConnectionError("instant drop")
+
+    def connect_fn(url, cert):
+        return FakeConn(notifies_fn=notifies_drop)
+
+    listener = WorkListener(
+        url=FAKE_URL,
+        cert_path=work_listener.DEFAULT_CA_CERT_PATH,
+        connect_fn=connect_fn,
+        now_fn=lambda: DAY_UTC,
+        monotonic_fn=lambda: mono["t"],
+        wait_fn=lambda d: waits.append(d),
+        backoff_reset_sec=60.0,
+    )
+
+    listener.run(max_cycles=10)
+
+    assert waits == [1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 60.0, 60.0, 1.0, 2.0]
 
 
 def test_select_1_keepalive_detects_hung_connection():
