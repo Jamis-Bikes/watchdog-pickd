@@ -1009,8 +1009,13 @@ def _next_wait_delay(
     """Seconds the door loop should sleep before its next tick."""
     import work_listener
 
-    if not is_listening or state.get("poll_work_missing"):
+    if not is_listening:
         return _until_open(poll_sec(now), now)
+    if state.get("poll_work_missing"):
+        last_poll = state.get("last_poll_work")
+        if last_poll is None:
+            return 0.0
+        return _until_open(max(0.0, poll_sec(now) - (now_mono - last_poll)), now)
 
     if state.get("listen_drain_immediate") or work_listener.has_listen_confirmed():
         return 0.0
@@ -1105,8 +1110,11 @@ def _run_loop_tick(
     if notified or safety_due:
         state["work_poll_pending"] = True
 
-    if not is_listening or state.get("poll_work_missing"):
+    if not is_listening:
         poll_due = True
+    elif state.get("poll_work_missing"):
+        last_poll = state.get("last_poll_work")
+        poll_due = last_poll is None or (tick_mono - last_poll) >= poll_sec(now)
     else:
         last_poll = state.get("last_poll_work")
         rate_ok = last_poll is None or (tick_mono - last_poll) >= poll_sec(now)
