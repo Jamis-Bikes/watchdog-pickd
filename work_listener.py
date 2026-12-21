@@ -20,14 +20,12 @@ from __future__ import annotations
 
 import logging
 import os
-import re
 import socket
 import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
-from urllib.parse import unquote, urlparse
 
 log = logging.getLogger("pickd-work-listener")
 
@@ -39,12 +37,6 @@ NOTIFY_TIMEOUT_SEC = 5.0
 QUERY_TIMEOUT_SEC = 5.0
 KEEPALIVE_PING_SEC = 180.0
 OFFHOURS_CHECK_SEC = 60.0
-
-_DSN_PASSWORD_RE = re.compile(r"(postgres(?:ql)?://[^:@/\s]+:)([^@/\s]+)(@)", re.IGNORECASE)
-_KV_PASSWORD_RE = re.compile(
-    r"(password\s*=\s*)(?:'[^']*'|\"[^\"]*\"|[^\s&;]+)",
-    re.IGNORECASE,
-)
 
 
 def db_url() -> str | None:
@@ -84,23 +76,75 @@ def _import_psycopg():
         return None
 
 
-def _safe_error(exc: Exception, url: str | None = None) -> str:
-    msg = str(exc)
-    if url:
-        msg = msg.replace(url, "<redacted>")
-        try:
-            pwd = urlparse(url).password
-        except Exception:  # noqa: BLE001
-            pwd = None
-        if pwd:
-            msg = msg.replace(pwd, "<redacted>")
-            decoded = unquote(pwd)
-            if decoded and decoded != pwd:
-                msg = msg.replace(decoded, "<redacted>")
-    msg = _DSN_PASSWORD_RE.sub(r"\1<redacted>\3", msg)
-    msg = _KV_PASSWORD_RE.sub(r"\1<redacted>", msg)
+def _classify_error(exc: Exception) -> str:
+    """Return a closed-set safe diagnosis without echoing any libpq or URL text."""
     name = type(exc).__name__
-    return f"{name}: {msg}" if msg else name
+    if isinstance(exc, FileNotFoundError):
+        return "missing ca cert"
+    if isinstance(exc, TimeoutError) or name == "ConnectionTimeout":
+        return "timeout"
+    sqlstate = getattr(exc, "sqlstate", None)
+    if sqlstate in ("28P01", "28000"):
+        return "auth failed"
+    lower = str(exc).lower()
+    if "timeout" in lower or "timed out" in lower:
+        return "timeout"
+    if (
+        "password authentication failed" in lower
+        or "authentication failed" in lower
+        or "no password supplied" in lower
+        or "fe_sendauth" in lower
+    ):
+        return "auth failed"
+    if any(tok in lower for tok in ("ssl", "certificate", "tls", "verify")):
+        return "tls/ssl error"
+    if any(
+        tok in lower
+        for tok in (
+            "could not translate host name",
+            "name or service not known",
+            "nodename nor servname",
+            "temporary failure in name resolution",
+            "getaddrinfo",
+        )
+    ):
+        return "dns error"
+    if "connection refused" in lower:
+        return "connection refused"
+    if any(
+        tok in lower
+        for tok in ("network is unreachable", "no route to host", "host is unreachable")
+    ):
+        return "network unreachable"
+    if name == "ProgrammingError" or any(
+        tok in lower
+        for tok in (
+            "invalid percent-encoded",
+            "invalid uri",
+            "invalid port",
+            "invalid connection option",
+            'missing "="',
+        )
+    ):
+        return "invalid connection config"
+    if any(
+        tok in lower
+        for tok in (
+            "server closed the connection",
+            "connection reset",
+            "broken pipe",
+            "consuming input failed",
+            "closed",
+            "eof",
+        )
+    ):
+        return "connection closed"
+    return "connection error"
+
+
+def _safe_error(exc: Exception) -> str:
+    """Format an exception using only its class name and a safe category label."""
+    return f"{type(exc).__name__} ({_classify_error(exc)})"
 
 
 def _close_quietly(conn) -> None:
@@ -421,7 +465,7 @@ class WorkListener:
                     break
                 attempt += 1
                 delay = backoff_delay(attempt)
-                safe = _safe_error(exc, self._url)
+                safe = _safe_error(exc)
                 (log.warning if attempt <= 3 else log.error)(
                     "work_listener: connection failed (%s) — retry #%d in %.0fs",
                     safe,

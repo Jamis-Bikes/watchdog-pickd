@@ -378,7 +378,46 @@ def test_never_logs_db_url_or_password(caplog):
     assert secret not in text
     assert kv_secret not in text
     assert FAKE_URL not in text
-    assert "<redacted>" in text
+    assert "failed to connect to" not in text
+    assert "RuntimeError (connection error)" in text
+
+
+def test_real_psycopg_percent_zz_password_never_logged(caplog):
+    pytest.importorskip("psycopg")
+    caplog.set_level(logging.DEBUG, logger="pickd-work-listener")
+    bad_url = "postgresql://bay2_watcher:pw@localhost/postgres?password=secret%zz"
+
+    listener = WorkListener(
+        url=bad_url,
+        cert_path=work_listener.DEFAULT_CA_CERT_PATH,
+        now_fn=lambda: DAY_UTC,
+        wait_fn=lambda d: None,
+    )
+
+    listener.run(max_cycles=1)
+
+    text = caplog.text
+    assert "secret%zz" not in text
+    assert "secret" not in text
+    assert "invalid percent-encoded" not in text
+    assert "ProgrammingError (invalid connection config)" in text
+
+
+@pytest.mark.parametrize(
+    ("exc", "expected"),
+    [
+        (RuntimeError("FATAL: password authentication failed for user raw-secret"), "auth failed"),
+        (TimeoutError("connect timed out raw-secret"), "timeout"),
+        (RuntimeError("could not translate host name 'raw-secret.host'"), "dns error"),
+        (RuntimeError("SSL error: certificate verify failed raw-secret"), "tls/ssl error"),
+        (ConnectionRefusedError("connection refused to raw-secret"), "connection refused"),
+        (RuntimeError("server closed the connection unexpectedly raw-secret"), "connection closed"),
+    ],
+)
+def test_safe_error_never_leaks_exception_message(exc, expected):
+    out = work_listener._safe_error(exc)
+    assert "raw-secret" not in out
+    assert out == f"{type(exc).__name__} ({expected})"
 
 
 def test_hung_select_1_blocking_connection_times_out_and_drops_listening():
