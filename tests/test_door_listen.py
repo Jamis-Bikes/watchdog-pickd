@@ -472,3 +472,130 @@ def test_loop_preserves_scanner_event_wakeup_and_failure_backoff(monkeypatch):
     assert waits[0] > 0
     # Failure #1 applies exponential backoff: poll_sec (10 s) * 2^1 = 20 s.
     assert waits[2] == 20.0
+
+
+def test_notify_preserved_and_retried_after_transient_rpc_error(monkeypatch):
+    monkeypatch.setattr(work_listener, "listening", lambda: True)
+    monkeypatch.setattr(door, "heartbeat", lambda c, v: None)
+    monkeypatch.setattr(door, "recover_stuck", lambda c: 0)
+    monkeypatch.setattr(door, "drain_order_request_events", lambda c: 0)
+    monkeypatch.setattr(door, "recover_stuck_requests", lambda c: 0)
+    monkeypatch.setattr(
+        door,
+        "reconcile",
+        lambda c: {"published": 0, "unchanged": 0, "skipped": 0, "failed": 0},
+    )
+    sent: list[str] = []
+    monkeypatch.setattr(
+        door,
+        "send_one",
+        lambda c, row, **kw: sent.append(row["order_number"]) or {"action": "sent"},
+    )
+
+    outcomes = [
+        {"captures_requested": [], "order_requests_queued": []},  # tick 1: initial OK at t=100
+        RuntimeError("transient RPC outage"),  # tick 2: notify at t=110 fails
+        {
+            "captures_requested": [_capture(77)],
+            "order_requests_queued": [],
+        },  # tick 3: retry at t=130
+    ]
+
+    class _FlakyClient:
+        def __init__(self):
+            self.rpc_calls = 0
+
+        def rpc(self, name, params=None):
+            assert name == "bay2_poll_work"
+            self.rpc_calls += 1
+            item = outcomes.pop(0)
+
+            class _Res:
+                def execute(self_inner):
+                    if isinstance(item, Exception):
+                        raise item
+                    return type("R", (), {"data": item})()
+
+            return _Res()
+
+    client = _FlakyClient()
+    monkeypatch.setattr(supabase_client, "get_client", lambda: client)
+
+    mono = {"t": 100.0}
+    monkeypatch.setattr(door.time, "monotonic", lambda: mono["t"])
+    waits: list[float] = []
+
+    class _ScriptedEvent(threading.Event):
+        def wait(self, timeout=None):
+            waits.append(timeout)
+            if len(waits) == 1:
+                # Notify arrives 10 s later (well before the 300 s safety limit).
+                mono["t"] = 110.0
+                work_listener.notify_event.set()
+                return True
+            if len(waits) == 2:
+                # Backoff finished (20 s later, still well before 300 s); NO new notify.
+                mono["t"] = 130.0
+                return True
+            door._stop.set()
+            return True
+
+    ev = _ScriptedEvent()
+    monkeypatch.setattr(door, "auto_scanner_events", lambda: ev)
+
+    door._loop()
+
+    assert client.rpc_calls == 3
+    assert sent == ["77"]
+    # Failure triggered 20 s backoff; after successful retry at t=130, next wait is
+    # the heartbeat due at t=160 (30 s), not 0 s or 10 s.
+    assert waits[1] == 20.0
+    assert waits[2] == 30.0
+
+
+def test_second_page_rpc_error_keeps_work_poll_pending(monkeypatch):
+    monkeypatch.setattr(work_listener, "listening", lambda: True)
+    sent: list[str] = []
+    monkeypatch.setattr(
+        door,
+        "send_one",
+        lambda c, row, **kw: sent.append(row["order_number"]) or {"action": "sent"},
+    )
+    outcomes = [
+        {"captures_requested": [_capture(i) for i in range(1, 21)], "order_requests_queued": []},
+        RuntimeError("second page boom"),
+        {"captures_requested": [_capture(21)], "order_requests_queued": []},
+    ]
+
+    class _Client:
+        def __init__(self):
+            self.rpc_calls = 0
+
+        def rpc(self, name, params=None):
+            self.rpc_calls += 1
+            item = outcomes.pop(0)
+
+            class _Res:
+                def execute(self_inner):
+                    if isinstance(item, Exception):
+                        raise item
+                    return type("R", (), {"data": item})()
+
+            return _Res()
+
+    client = _Client()
+    state = _base_state(last_poll_work=100.0, work_poll_pending=False)
+    work_listener.notify_event.set()
+
+    with pytest.raises(RuntimeError, match="second page boom"):
+        door._run_loop_tick(client, "v1", state, now_mono=110.0)
+
+    assert state["work_poll_pending"] is True
+    assert client.rpc_calls == 2
+    assert len(sent) == 20
+
+    # Next tick (no notify, before safety limit) retries and completes the drain.
+    door._run_loop_tick(client, "v1", state, now_mono=130.0)
+    assert state["work_poll_pending"] is False
+    assert client.rpc_calls == 3
+    assert sent[-1] == "21"

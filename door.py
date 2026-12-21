@@ -1085,18 +1085,24 @@ def _run_loop_tick(client, version: str, state: dict, *, now_mono: float | None 
 
     is_listening = work_listener.listening()
     notified = work_listener.consume_notify()
+    if notified:
+        state["work_poll_pending"] = True
     refill_truncated = bool(
         drained[0] > 0 and state.get("order_requests_truncated") and not _scanner_queue_nonempty()
     )
     poll_due = (
         not is_listening
         or bool(state.get("poll_work_missing"))
-        or notified
+        or bool(state.get("work_poll_pending"))
         or refill_truncated
         or _due(state.get("last_poll_work"), tick_mono, listen_safety_sec(), slack=0.5)
     )
     if poll_due:
+        # Keep the pending flag until the full drain completes without error so a
+        # transient RPC failure retries right after backoff instead of waiting 300 s.
+        state["work_poll_pending"] = True
         _poll_and_drain_work(client, state, req_ok=req_ok, is_listening=is_listening)
+        state["work_poll_pending"] = False
         state["last_poll_work"] = tick_mono if now_mono is not None else time.monotonic()
 
     if _due(state["last_reconcile"], tick_mono, reconcile_sec(), slack=0.5):
@@ -1120,6 +1126,7 @@ def _loop() -> None:
         "last_heartbeat": None,
         "last_reconcile": None,
         "last_poll_work": None,
+        "work_poll_pending": False,
         "recovered_once": False,
         "requests_failing": False,
         "last_recover_requests": None,
