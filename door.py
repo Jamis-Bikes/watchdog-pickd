@@ -962,22 +962,26 @@ def _scanner_queue_nonempty() -> bool:
         return bool(auto_scanner._req_queue)
 
 
-def _poll_and_drain_work(client, state: dict, *, req_ok: bool, is_listening: bool) -> bool:
+def _poll_and_drain_work(client, state: dict, *, req_ok: bool, is_listening: bool) -> str:
     """Call `bay2_poll_work` and drain while either list hits its `LIMIT 20`.
 
     `poll_requests` moves captures out of `requested` synchronously, so repeating
     drains them completely. `poll_order_requests` only copies queued rows into
     memory (they stay `queued` in Postgres until the scanner takes them), so we
-    stop if a saturated side returns the exact same batch twice and mark
-    `order_requests_truncated` to re-poll once the local queue empties.
+    compare unordered ID sets separately for captures and order requests and stop
+    when neither saturated side makes progress.
 
-    Returns False when `MAX_DRAIN_PASSES` was exhausted with saturated work still
-    remaining, so the loop keeps `work_poll_pending` and continues next tick.
+    Returns one of:
+    - `"done"`: drained cleanly (or fell back to legacy separate polls).
+    - `"truncated"`: only `order_requests_queued` stayed saturated with the same
+      ID set (waiting for the scanner to work through the local queue).
+    - `"stalled"`: `captures_requested` stayed saturated with the same ID set.
+    - `"max_passes"`: hit `MAX_DRAIN_PASSES` with saturated work remaining.
     """
     import stock_reread
 
-    prev_cap_key = None
-    prev_req_key = None
+    prev_cap_ids = state.get("last_stuck_cap_ids")
+    prev_req_ids = state.get("last_stuck_req_ids")
     req_saturated = False
     passes = 0
 
@@ -999,7 +1003,9 @@ def _poll_and_drain_work(client, state: dict, *, req_ok: bool, is_listening: boo
             if _run_order_requests_step(state, lambda: poll_order_requests(client)) and req_ok:
                 state["requests_failing"] = False
             state["order_requests_truncated"] = False
-            return True
+            state["last_stuck_cap_ids"] = None
+            state["last_stuck_req_ids"] = None
+            return "done"
 
         if state.get("poll_work_missing"):
             log.info("door: bay2_poll_work RPC is active again")
@@ -1020,25 +1026,36 @@ def _poll_and_drain_work(client, state: dict, *, req_ok: bool, is_listening: boo
 
         cap_saturated = len(captures) >= POLL_WORK_LIMIT
         req_saturated = len(queued) >= POLL_WORK_LIMIT
-        if not (cap_saturated or req_saturated):
+        if not cap_saturated:
+            state["last_stuck_cap_ids"] = None
+        if not req_saturated:
+            state["last_stuck_req_ids"] = None
             state["order_requests_truncated"] = False
-            return True
+        if not (cap_saturated or req_saturated):
+            return "done"
 
-        cap_key = tuple(str(r.get("order_number")) for r in captures)
-        req_key = tuple((r.get("id"), str(r.get("order_number"))) for r in queued)
-        made_progress = (cap_saturated and cap_key != prev_cap_key) or (
-            req_saturated and req_key != prev_req_key
-        )
-        if not made_progress:
+        cap_ids = frozenset(str(r.get("order_number")) for r in captures)
+        req_ids = frozenset((r.get("id"), str(r.get("order_number"))) for r in queued)
+        cap_progress = cap_saturated and cap_ids != prev_cap_ids
+        req_progress = req_saturated and req_ids != prev_req_ids
+        if not (cap_progress or req_progress):
+            state["last_stuck_cap_ids"] = cap_ids if cap_saturated else None
+            state["last_stuck_req_ids"] = req_ids if req_saturated else None
             state["order_requests_truncated"] = req_saturated
-            return True
+            return "stalled" if cap_saturated else "truncated"
 
-        prev_cap_key = cap_key if cap_saturated else None
-        prev_req_key = req_key if req_saturated else None
+        if cap_progress:
+            state["last_stuck_cap_ids"] = None
+        if req_progress:
+            state["last_stuck_req_ids"] = None
+        prev_cap_ids = cap_ids if cap_saturated else None
+        prev_req_ids = req_ids if req_saturated else None
 
     log.warning("door: bay2_poll_work drain hit %d passes — yielding until next tick", passes)
     state["order_requests_truncated"] = req_saturated
-    return False
+    state["last_stuck_cap_ids"] = None
+    state["last_stuck_req_ids"] = None
+    return "max_passes"
 
 
 def _next_wait_delay(
@@ -1049,17 +1066,25 @@ def _next_wait_delay(
     now: datetime | None = None,
 ) -> float:
     """Seconds the door loop should sleep before its next tick."""
+    import work_listener
+
     if not is_listening or state.get("poll_work_missing"):
         return _until_open(poll_sec(now), now)
+
+    remaining = []
+    work_poll_after = state.get("work_poll_after")
     if state.get("work_poll_pending"):
-        return 0.0
+        if work_poll_after is None:
+            return 0.0
+        remaining.append(max(0.0, work_poll_after - now_mono))
+    elif work_poll_after is not None and work_listener.has_pending_notify():
+        remaining.append(max(0.0, work_poll_after - now_mono))
 
     intervals = (
         ("last_poll_work", listen_safety_sec()),
         ("last_heartbeat", heartbeat_sec(now)),
         ("last_reconcile", reconcile_sec(now)),
     )
-    remaining = []
     for key, interval in intervals:
         last_at = state.get(key)
         if last_at is None:
@@ -1117,6 +1142,8 @@ def _run_loop_tick(client, version: str, state: dict, *, now_mono: float | None 
         state["next_recover_requests_at"] = tick_mono + backoff
 
     is_listening = work_listener.listening()
+    work_poll_after = state.get("work_poll_after")
+    cooldown_active = work_poll_after is not None and tick_mono < work_poll_after - 0.5
     notified = work_listener.consume_notify()
     if notified:
         state["work_poll_pending"] = True
@@ -1126,16 +1153,31 @@ def _run_loop_tick(client, version: str, state: dict, *, now_mono: float | None 
     poll_due = (
         not is_listening
         or bool(state.get("poll_work_missing"))
-        or bool(state.get("work_poll_pending"))
-        or refill_truncated
-        or _due(state.get("last_poll_work"), tick_mono, listen_safety_sec(), slack=0.5)
+        or (
+            not cooldown_active
+            and (
+                bool(state.get("work_poll_pending"))
+                or refill_truncated
+                or _due(state.get("last_poll_work"), tick_mono, listen_safety_sec(), slack=0.5)
+            )
+        )
     )
     if poll_due:
-        # Keep the pending flag until the full drain completes without error so a
+        # Keep the pending flag (with no cooldown) until the drain returns so a
         # transient RPC failure retries right after backoff instead of waiting 300 s.
         state["work_poll_pending"] = True
-        completed = _poll_and_drain_work(client, state, req_ok=req_ok, is_listening=is_listening)
-        state["work_poll_pending"] = not completed
+        state["work_poll_after"] = None
+        outcome = _poll_and_drain_work(client, state, req_ok=req_ok, is_listening=is_listening)
+        if outcome == "done":
+            state["work_poll_pending"] = False
+            state["work_poll_after"] = None
+        elif outcome == "truncated":
+            state["work_poll_pending"] = False
+            state["work_poll_after"] = tick_mono + poll_sec()
+        else:
+            # "max_passes" or "stalled": keep pending, wait at least poll_sec().
+            state["work_poll_pending"] = True
+            state["work_poll_after"] = tick_mono + poll_sec()
         state["last_poll_work"] = tick_mono if now_mono is not None else time.monotonic()
 
     if _due(state["last_reconcile"], tick_mono, reconcile_sec(), slack=0.5):
@@ -1160,6 +1202,9 @@ def _loop() -> None:
         "last_reconcile": None,
         "last_poll_work": None,
         "work_poll_pending": False,
+        "work_poll_after": None,
+        "last_stuck_cap_ids": None,
+        "last_stuck_req_ids": None,
         "recovered_once": False,
         "requests_failing": False,
         "last_recover_requests": None,
@@ -1188,12 +1233,18 @@ def _loop() -> None:
                 client = get_client()
             _run_loop_tick(client, version, state)
             failures = 0
-            if work_listener.has_pending_notify() or state.get("work_poll_pending"):
+            now_after = time.monotonic()
+            work_poll_after = state.get("work_poll_after")
+            cooling_down = work_poll_after is not None and now_after < work_poll_after - 0.5
+            if not cooling_down and (
+                work_listener.has_pending_notify()
+                or (state.get("work_poll_pending") and work_poll_after is None)
+            ):
                 delay = 0.0
             else:
                 delay = _next_wait_delay(
                     state,
-                    now_mono=time.monotonic(),
+                    now_mono=now_after,
                     is_listening=work_listener.listening(),
                 )
         except Exception as e:  # noqa: BLE001 — the loop outlives any single failure

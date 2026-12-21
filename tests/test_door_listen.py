@@ -787,14 +787,81 @@ def test_drain_hitting_max_passes_keeps_work_poll_pending_and_continues(monkeypa
     assert client.rpc_calls == 2
     assert len(sent) == 40
     assert state["work_poll_pending"] is True
-    assert door._next_wait_delay(state, now_mono=110.0, is_listening=True) == 0.0
+    # Cooldown enforces at least poll_sec() (10 s) before continuing, never 0.0.
+    assert door._next_wait_delay(state, now_mono=110.0, is_listening=True) == 10.0
 
-    # Next tick (no notify, before 300 s) continues immediately and drains #41.
-    door._run_loop_tick(client, "v1", state, now_mono=110.0)
+    # Before cooldown expires (t=115.0): does not call the RPC yet.
+    door._run_loop_tick(client, "v1", state, now_mono=115.0)
+    assert client.rpc_calls == 2
+
+    # After poll_sec() (t=120.0, no notify): continues and drains #41.
+    door._run_loop_tick(client, "v1", state, now_mono=120.0)
     assert client.rpc_calls == 3
     assert len(sent) == 41 and sent[-1] == "41"
     assert state["work_poll_pending"] is False
-    assert door._next_wait_delay(state, now_mono=110.0, is_listening=True) > 0.0
+    assert door._next_wait_delay(state, now_mono=120.0, is_listening=True) > 0.0
+
+
+def test_alternating_order_same_20_rows_does_not_loop_and_throttles_to_poll_sec(monkeypatch):
+    monkeypatch.setattr(work_listener, "listening", lambda: True)
+    monkeypatch.setattr(door, "heartbeat", lambda c, v: None)
+    monkeypatch.setattr(door, "recover_stuck", lambda c: 0)
+    monkeypatch.setattr(door, "drain_order_request_events", lambda c: 0)
+    monkeypatch.setattr(door, "recover_stuck_requests", lambda c: 0)
+    monkeypatch.setattr(
+        door,
+        "reconcile",
+        lambda c: {"published": 0, "unchanged": 0, "skipped": 0, "failed": 0},
+    )
+    monkeypatch.setattr(door, "send_one", lambda c, row, **kw: {"action": "sent"})
+
+    asc_reqs = [_order_req(i) for i in range(1, 21)]
+    desc_reqs = list(reversed(asc_reqs))
+    asc_caps = [_capture(i) for i in range(1, 21)]
+    desc_caps = list(reversed(asc_caps))
+
+    class _AlternatingClient:
+        def __init__(self):
+            self.rpc_calls = 0
+
+        def rpc(self, name, params=None):
+            self.rpc_calls += 1
+            even = (self.rpc_calls % 2) == 0
+            data = {
+                "captures_requested": desc_caps if even else asc_caps,
+                "order_requests_queued": desc_reqs if even else asc_reqs,
+                "stock_reread": {},
+            }
+            return _FakeRpcResult(data)
+
+    client = _AlternatingClient()
+    state = _base_state(last_heartbeat=100.0, last_reconcile=100.0, last_poll_work=100.0)
+
+    # Tick at t=100: detects identical sets on pass 2 (never runs 25 passes), cools down 10 s.
+    work_listener.notify_event.set()
+    door._run_loop_tick(client, "v1", state, now_mono=100.0)
+    assert client.rpc_calls == 2
+    assert door._next_wait_delay(state, now_mono=100.0, is_listening=True) == 10.0
+
+    # Frequent notifies/ticks across 30 s: at most 1 RPC every 10 s once stuck is detected.
+    for t in (101.0, 105.0):
+        work_listener.notify_event.set()
+        door._run_loop_tick(client, "v1", state, now_mono=t)
+    assert client.rpc_calls == 2
+
+    door._run_loop_tick(client, "v1", state, now_mono=110.0)
+    assert client.rpc_calls == 3
+    assert door._next_wait_delay(state, now_mono=110.0, is_listening=True) == 10.0
+
+    for t in (112.0, 115.0):
+        work_listener.notify_event.set()
+        door._run_loop_tick(client, "v1", state, now_mono=t)
+    assert client.rpc_calls == 3
+
+    door._run_loop_tick(client, "v1", state, now_mono=120.0)
+    assert client.rpc_calls == 4
+    door._run_loop_tick(client, "v1", state, now_mono=130.0)
+    assert client.rpc_calls == 5
 
 
 def test_35_order_requests_full_started_result_cycle_drains_remaining_15(monkeypatch):
