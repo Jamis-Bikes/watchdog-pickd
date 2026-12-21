@@ -85,12 +85,13 @@ def _cursor_file():
     return Path(os.environ["SCAN_CURSOR_PATH"]).read_text()
 
 
-def _serve(number, cap, rid=7, attempts=0):
+def _serve(number, cap, rid=7, attempts=0, restart_fn=None):
     return auto_scanner.serve_request(
         {"id": rid, "order_number": number, "attempts": attempts},
         Driver(),
         capture_fn=cap,
         preview_fn=_preview,
+        restart_fn=restart_fn or (lambda d, dead_screen=None: None),
     )
 
 
@@ -123,7 +124,9 @@ def test_892090_never_moves_the_cursor_found_or_not():
     before = _cursor_file()
 
     def not_there(n, d):
-        raise OrderNotFound("Invalid Order Number")
+        if n == "892090":
+            raise OrderNotFound("Invalid Order Number")
+        return f"ORDER {n}"
 
     r = _serve("892090", not_there)
     assert r["request"] == "not_in_as400"
