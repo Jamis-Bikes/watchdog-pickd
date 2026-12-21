@@ -144,11 +144,13 @@ lunes a viernes de 06 a 19 h NY (`door.is_daytime_ny`) y ejecuta `LISTEN bay2_wo
 
 - **Qué quita:** `door.py` pasa de ~3.450 llamadas/día a `bay2_poll_work` (casi todas vacías)
   a unos pocos drenajes por pedido más un tope de seguridad cada 5 min
-  (`AS400_DOOR_LISTEN_SAFETY_SEC=300`, ~156 llamadas/día en las 13 h laborales). Al despertar
-  por aviso, drena completo: si `captures_requested` o `order_requests_queued` traen 20 filas
-  (`LIMIT 20`), repite hasta bajar de 20 (cortando si una cola `queued` saturada devuelve el
-  mismo lote sin progreso, y re-sondeando cuando el escáner la vacía). Una ráfaga durante el
-  procesado produce un solo drenaje extra.
+  (`AS400_DOOR_LISTEN_SAFETY_SEC=300`, ~156 llamadas/día en las 13 h laborales). Usa una sola
+  marca pegajosa `work_poll_pending` (se activa con aviso, confirmación de `LISTEN`, tope de
+  300 s, fallo de la RPC o respuesta con 20 filas en cualquiera de las dos colas, y sólo se
+  borra tras una RPC correcta que devuelva menos de 20 en ambas) con un único ritmo mínimo
+  `poll_sec()` evaluado en el momento de la comprobación (excepto tras confirmar una nueva
+  sesión de `LISTEN`, que consulta al instante). Una ráfaga durante el procesado produce un
+  solo drenaje extra.
 - **Degradación y horario:** fuera de horario cierra la conexión y sigue el ritmo de 300 s.
   Tras confirmar `LISTEN` despierta una vez a `door.py` para recoger lo que llegó mientras no
   escuchaba. Si la conexión cae (o falla `SELECT 1` de keepalive), reconecta con espera
