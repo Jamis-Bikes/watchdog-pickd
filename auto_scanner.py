@@ -633,9 +633,7 @@ def _parse_request_timestamp(raw) -> datetime | None:
 
 def _request_skip_reason(req: dict, now: datetime) -> str | None:
     """Return why a queued request must not be typed, or None if it is still valid."""
-    if "requested_at" not in req or req["requested_at"] is None:
-        return None
-    ts = _parse_request_timestamp(req["requested_at"])
+    ts = _parse_request_timestamp(req.get("requested_at"))
     if ts is None:
         return "unreadable_timestamp"
     cutoff = datetime.fromtimestamp(now.timestamp() - REQUEST_EXPIRE_SEC, tz=timezone.utc)
