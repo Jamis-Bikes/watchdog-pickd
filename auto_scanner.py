@@ -394,9 +394,17 @@ def _meta_from_preview(preview: dict) -> dict:
     }
 
 
+# Cuánto dura la marca «sesión comprobada viva» tras abrir la última orden
+# conocida: evita recapturar la conocida en cada vuelta de not_found o petición.
+SESSION_PROVEN_ALIVE_SEC = float(
+    os.getenv("SCAN_SESSION_PROVEN_ALIVE_SEC", str(NOT_FOUND_WAIT_SEC))
+)
+
 # Último número que el barrido vio como not_found, atado al archivo de cursor
 # (así dos tmp_path distintos en tests no se mezclan y en Bay 2 es una sola ruta).
 _last_not_found: tuple[str, str] | None = None
+# (cursor_path, monotonic_ts, known_order_number)
+_session_alive: tuple[str, float, int] | None = None
 
 
 def _not_found_key(n) -> tuple[str, str]:
@@ -417,14 +425,39 @@ def _clear_not_found() -> None:
     _last_not_found = None
 
 
+def _note_session_alive(known: int, now: float | None = None) -> None:
+    global _session_alive
+    ts = time.monotonic() if now is None else now
+    _session_alive = (str(scanned_store._cursor_path()), ts, known)
+
+
+def _session_proven_alive(now: float | None = None) -> int | None:
+    if _session_alive is None:
+        return None
+    path, ts, known = _session_alive
+    if path != str(scanned_store._cursor_path()):
+        return None
+    cur = time.monotonic() if now is None else now
+    if (cur - ts) < SESSION_PROVEN_ALIVE_SEC:
+        return known
+    return None
+
+
+def _clear_session_alive() -> None:
+    global _session_alive
+    _session_alive = None
+
+
 def _reset_not_found_for_tests() -> None:
     _clear_not_found()
+    _clear_session_alive()
 
 
 def _restart_dead_session(label, driver, dead_screen, restart_fn, reason) -> bool:
     """Reinicia la sesión con Cmd+N si todos los frenos lo permiten.
 
     Devuelve True si el reinicio tuvo éxito, False si se omitió o falló."""
+    _clear_session_alive()
     can_restart = (
         driver is not None
         and hasattr(driver, "new_window")
@@ -556,6 +589,10 @@ def run_scan_step(
         if not _had_prior_not_found(n):
             _remember_not_found(n)
             return {"action": "not_found", "number": str(n)}
+        alive = _session_proven_alive()
+        if alive is not None:
+            log.info("auto-scan: #%s Invalid aceptado (sesión probada viva con #%s)", n, alive)
+            return {"action": "not_found", "number": str(n)}
         if _another_order_opens(n, e, driver, capture_fn, start=start) is not None:
             return {"action": "not_found", "number": str(n)}
         # Segundo not_found y la última orden conocida tampoco abre (o no hay):
@@ -563,8 +600,10 @@ def run_scan_step(
         session_err = e
         dead_screen = getattr(e, "screen", None)
     except AS400ManualLoginRequired:
+        _clear_session_alive()
         return {"action": "unavailable", "number": str(n)}
     except (AS400Disconnected, AS400SessionClosed) as e:
+        _clear_session_alive()
         dead_screen = getattr(e, "screen", None)
         parked = _park_if_session_fine(n, e, driver, capture_fn, start=start)
         if parked is not None:
@@ -591,16 +630,22 @@ def run_scan_step(
         if not _had_prior_not_found(n):
             _remember_not_found(n)
             return {"action": "not_found", "number": str(n)}
+        alive = _session_proven_alive()
+        if alive is not None:
+            log.info("auto-scan: #%s Invalid aceptado (sesión probada viva con #%s)", n, alive)
+            return {"action": "not_found", "number": str(n)}
         if _another_order_opens(n, e2, driver, capture_fn, start=start) is not None:
             return {"action": "not_found", "number": str(n)}
         return {"action": "unavailable", "number": str(n)}
     except AS400SessionClosed as e2:
+        _clear_session_alive()
         parked = _park_if_session_fine(n, e2, driver, capture_fn, start=start)
         if parked is not None:
             _clear_not_found()
             return parked
         return {"action": "unavailable", "number": str(n)}
     except (AS400Disconnected, AS400ManualLoginRequired):
+        _clear_session_alive()
         return {"action": "unavailable", "number": str(n)}
     except CaptureError:
         return {"action": "incomplete", "number": str(n)}
@@ -684,6 +729,7 @@ def _another_order_opens(
     try:
         capture_fn(str(known), driver)
     except Exception as probe_err:  # noqa: BLE001 — cualquier fallo = no está probado
+        _clear_session_alive()
         if is_invalid:
             log.warning(
                 "auto-scan: #%s dice Invalid pero #%s tampoco abre: sesión caída (%s)",
@@ -694,6 +740,7 @@ def _another_order_opens(
         else:
             log.info("auto-scan: #%s did not open and neither did #%s (%s)", n, known, probe_err)
         return None
+    _note_session_alive(known)
     if is_invalid:
         log.info("auto-scan: #%s Invalid confirmado (#%s abre)", n, known)
     return known
@@ -908,6 +955,14 @@ def serve_request(
         except OrderVoidSkip:
             return result("void", "request_closed")
         except OrderNotFound as e:
+            alive = _session_proven_alive()
+            if alive is not None:
+                log.info(
+                    "auto-scan: #%s Invalid aceptado (sesión probada viva con #%s)",
+                    number,
+                    alive,
+                )
+                return result("not_in_as400", "request_closed", f"#{alive} opens")
             known = _another_order_opens(number, e, driver, capture_fn)
             if known is not None:
                 return result("not_in_as400", "request_closed", f"#{known} opens")
@@ -916,6 +971,7 @@ def serve_request(
             _restart_dead_session(number, driver, getattr(e, "screen", None), restart_fn, e)
             return result("retry", "unavailable", f"session: {e}"[:300])
         except AS400SessionClosed as e:
+            _clear_session_alive()
             dead_screen = getattr(e, "screen", None)
             known = _another_order_opens(number, e, driver, capture_fn)
             if known is not None:
@@ -926,6 +982,7 @@ def serve_request(
             _restart_dead_session(number, driver, dead_screen, restart_fn, e)
             return result("retry", "unavailable", f"session: {e}"[:300])
         except (AS400Disconnected, AS400ManualLoginRequired) as e:
+            _clear_session_alive()
             return result("retry", "unavailable", f"{type(e).__name__}: {e}"[:300])
         except CaptureError as e:
             # A medias (sin END OF ORDER, el operario tomó el teclado…).
