@@ -118,6 +118,21 @@ def seed_flag(
     return normalized
 
 
+def clear_seeded_ttl() -> None:
+    """Drop any listen-mode TTL extension so the flag reverts to its normal TTL."""
+    with _flag_lock:
+        _flag_cache["ttl_sec"] = None
+
+
+def _is_work_listener_listening() -> bool:
+    try:
+        import work_listener
+
+        return work_listener.listening()
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
@@ -133,12 +148,13 @@ def _client(client=None):
 def _flag(client=None) -> dict:
     """The `app_flags` row, cached by NY schedule (15 s day / 300 s off-hours). Unreadable is off."""
     now = time.monotonic()
+    listen_active = _is_work_listener_listening()
     with _flag_lock:
         if _flag_cache["row"] is not None:
             ttl = flag_ttl_sec()
             if _flag_cache.get("door_seeded"):
                 seeded_ttl = _flag_cache.get("ttl_sec")
-                if seeded_ttl is not None:
+                if seeded_ttl is not None and listen_active:
                     ttl = max(ttl, float(seeded_ttl))
                 ttl += DOOR_SEEDED_SLACK_SEC
             if now - _flag_cache["at"] < ttl:

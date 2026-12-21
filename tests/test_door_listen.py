@@ -652,3 +652,98 @@ def test_failed_recover_stuck_requests_backs_off_instead_of_zero_delay(monkeypat
     assert calls["n"] == 3
     assert state["recover_failures"] == 0
     assert state["next_recover_requests_at"] == 460.0
+
+
+def test_stock_reread_reverts_to_short_ttl_when_listener_drops(monkeypatch):
+    listening_state = {"on": True}
+    monkeypatch.setattr(work_listener, "listening", lambda: listening_state["on"])
+    monkeypatch.setattr(stock_reread, "flag_ttl_sec", lambda now=None: 15.0)
+    mono = {"t": 100.0}
+    monkeypatch.setattr(stock_reread.time, "monotonic", lambda: mono["t"])
+
+    reads = []
+
+    class _FlagClient:
+        def table(self, name):
+            assert name == "app_flags"
+            reads.append(mono["t"])
+
+            class _Q:
+                def select(self, *a):
+                    return self
+
+                def eq(self, *a):
+                    return self
+
+                def limit(self, *a):
+                    return self
+
+                def execute(self):
+                    return type("R", (), {"data": [{"enabled": False, "config": {}}]})()
+
+            return _Q()
+
+    stock_reread.seed_flag(
+        {"enabled": True, "config": {"rev": "r-listen", "skus": ["03-4035BL"]}},
+        now_mono=100.0,
+        ttl_sec=300.0,
+    )
+    mono["t"] = 120.0
+    assert stock_reread.active(_FlagClient()) is True
+    assert reads == []
+
+    # Listener drops → reverts to short daytime TTL (15 + 15 = 30 s) and reads app_flags.
+    listening_state["on"] = False
+    mono["t"] = 135.0
+    assert stock_reread.active(_FlagClient()) is False
+    assert reads == [135.0]
+
+
+@pytest.mark.parametrize("mode", ["missing_404", "rpc_error"])
+def test_stock_reread_reverts_to_short_ttl_on_rpc_404_and_rpc_error(monkeypatch, mode):
+    monkeypatch.setattr(work_listener, "listening", lambda: True)
+    monkeypatch.setattr(stock_reread, "flag_ttl_sec", lambda now=None: 15.0)
+    mono = {"t": 100.0}
+    monkeypatch.setattr(stock_reread.time, "monotonic", lambda: mono["t"])
+    monkeypatch.setattr(door.time, "monotonic", lambda: mono["t"])
+
+    reads = []
+
+    class _FlagClient:
+        def table(self, name):
+            assert name == "app_flags"
+            reads.append(mono["t"])
+
+            class _Q:
+                def select(self, *a):
+                    return self
+
+                def eq(self, *a):
+                    return self
+
+                def limit(self, *a):
+                    return self
+
+                def execute(self):
+                    return type("R", (), {"data": [{"enabled": False, "config": {}}]})()
+
+            return _Q()
+
+    stock_reread.seed_flag(
+        {"enabled": True, "config": {"rev": "r-listen", "skus": ["03-4035BL"]}},
+        now_mono=100.0,
+        ttl_sec=300.0,
+    )
+
+    if mode == "missing_404":
+        client = _ScriptedRpcClient([], missing_exc=RuntimeError("PGRST202 404 not found"))
+        door._poll_and_drain_work(client, _base_state(), req_ok=True, is_listening=True)
+    else:
+        client = _ScriptedRpcClient([], missing_exc=RuntimeError("500 internal error"))
+        with pytest.raises(RuntimeError, match="500 internal error"):
+            door._poll_and_drain_work(client, _base_state(), req_ok=True, is_listening=True)
+
+    # Even while listener is still True, RPC failure/404 cleared the long TTL.
+    mono["t"] = 135.0
+    assert stock_reread.active(_FlagClient()) is False
+    assert reads == [135.0]

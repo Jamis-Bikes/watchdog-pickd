@@ -980,8 +980,13 @@ def _poll_and_drain_work(client, state: dict, *, req_ok: bool, is_listening: boo
 
     for _ in range(MAX_DRAIN_PASSES):
         passes += 1
-        work = poll_work(client)
+        try:
+            work = poll_work(client)
+        except Exception:
+            stock_reread.clear_seeded_ttl()
+            raise
         if work is None:
+            stock_reread.clear_seeded_ttl()
             if hasattr(client, "rpc") and not state.get("poll_work_missing"):
                 log.warning(
                     "door: bay2_poll_work RPC not available — falling back to separate polls"
