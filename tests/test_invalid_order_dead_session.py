@@ -11,6 +11,7 @@ import as400_capture
 import auto_scanner
 import operator_sentinel
 import scanned_store
+import session_keeper
 from as400_capture import (
     KEY_CODES,
     AS400SessionClosed,
@@ -58,6 +59,19 @@ ITEMS_END = (
     " END OF ORDER"
 )
 
+SIGN_ON_SCREEN = (
+    "                                   Sign On\n"
+    "                                               System  . . . . . :   S104DPPM\n"
+    "                User  . . . . . . . . . . . . . .\n"
+    "                Password  . . . . . . . . . . . .\n"
+)
+
+CUSTOMER_DISPLAY_SCREEN = (
+    "                           CUSTOMER DISPLAY\n"
+    " Customer: 0003574 00\n"
+    " Phone: 555-1234\n"
+)
+
 
 class FakeCaptureDriver:
     def __init__(self, screens):
@@ -101,6 +115,8 @@ def _state(tmp_path, monkeypatch):
     as400_capture._reset_restart_backoff_for_tests()
     operator_sentinel._reset_for_tests()
     auto_scanner._reset_not_found_for_tests()
+    session_keeper.back()
+    session_keeper.known()
     auto_scanner._req_queue.clear()
     auto_scanner._req_events.clear()
     auto_scanner._req_current = None
@@ -112,6 +128,8 @@ def _state(tmp_path, monkeypatch):
     monkeypatch.delenv("AS400_AUTO_RESTART", raising=False)
     monkeypatch.delenv("AS400_WAIT_FOR_SETTLED", raising=False)
     yield
+    session_keeper.back()
+    session_keeper.known()
     auto_scanner._reset_not_found_for_tests()
     auto_scanner._req_queue.clear()
     auto_scanner._req_events.clear()
@@ -504,3 +522,106 @@ def test_serve_request_reuses_proven_alive_cache_until_expired(monkeypatch):
     assert r3["request"] == "not_in_as400"
     assert asked == ["882580", "882579", "882580", "882580", "882579"]
     assert restarts == []
+
+
+def test_sweep_and_request_respect_blocks_restart_from_probe_sign_on(monkeypatch):
+    """Hallazgo 2 de Codex: si la prueba ve Sign On, blocks_restart ve Sign On (no el Invalid)."""
+    _seed_known("882579")
+    monkeypatch.setenv("AS400_SESSION_KEEPER", "1")
+    monkeypatch.setenv("AS400_RETAKE_WAIT_SEC", "180")
+    restarts = []
+
+    drv_sweep = FakeCaptureDriver(
+        [
+            EMPTY_SEARCH,
+            INVALID_ORDER_SCREEN,  # 1er not_found #882580
+            EMPTY_SEARCH,
+            INVALID_ORDER_SCREEN,  # 2do not_found #882580
+            SIGN_ON_SCREEN,  # prueba #882579 cae en Sign On
+        ]
+    )
+
+    def cap_real(n, d):
+        return capture_order(n, d, page_wait=0)
+
+    r1 = auto_scanner.run_scan_step(
+        drv_sweep,
+        start=880112,
+        capture_fn=cap_real,
+        preview_fn=_preview,
+        restart_fn=lambda d, dead_screen=None: restarts.append(dead_screen),
+    )
+    assert r1 == {"action": "not_found", "number": "882580"}
+
+    r2 = auto_scanner.run_scan_step(
+        drv_sweep,
+        start=880112,
+        capture_fn=cap_real,
+        preview_fn=_preview,
+        restart_fn=lambda d, dead_screen=None: restarts.append(dead_screen),
+    )
+    assert r2 == {"action": "unavailable", "number": "882580"}
+    assert restarts == []
+
+    # Igual en serve_request.
+    session_keeper.back()
+    drv_req = FakeCaptureDriver([EMPTY_SEARCH, INVALID_ORDER_SCREEN, SIGN_ON_SCREEN])
+    r_req = auto_scanner.serve_request(
+        {"id": 9, "order_number": "882580", "attempts": 0},
+        drv_req,
+        capture_fn=cap_real,
+        preview_fn=_preview,
+        restart_fn=lambda d, dead_screen=None: restarts.append(dead_screen),
+    )
+    assert r_req["request"] == "retry"
+    assert r_req["action"] == "unavailable"
+    assert restarts == []
+
+
+def test_probe_landing_on_operator_screen_skips_restart(monkeypatch):
+    """Un reinicio directo respeta la espera especial de OPERATOR_SCREENS (600 s)."""
+    _seed_known("882579")
+    monkeypatch.setattr(auto_scanner, "operator_idle_seconds", lambda: 120.0)
+    monkeypatch.setattr(auto_scanner, "ignoring_operator", lambda: False)
+    restarts = []
+
+    def cap(n, drv):
+        if n == "882580":
+            raise OrderNotFound("Invalid Order Number", screen=INVALID_ORDER_SCREEN)
+        raise AS400SessionClosed("on customer", screen=CUSTOMER_DISPLAY_SCREEN)
+
+    r = _serve("882580", cap, restarts)
+    assert r["request"] == "retry"
+    assert r["action"] == "unavailable"
+    assert restarts == []
+
+
+def test_sweep_caps_invalid_restarts_to_one_per_number_per_20_min(monkeypatch):
+    """Hallazgo 1 de Codex (conocida falla siempre): tope de 1 reinicio por número cada 20 min."""
+    _seed_known("882579")
+    clock = {"now": 5000.0}
+    monkeypatch.setattr(auto_scanner.time, "monotonic", lambda: clock["now"])
+    restarts = []
+
+    def cap(n, drv):
+        if n == "882580":
+            raise OrderNotFound("Invalid Order Number", screen=INVALID_ORDER_SCREEN)
+        raise AS400SessionClosed("void or broken known", screen=EMPTY_SEARCH)
+
+    def fake_restart(drv, dead_screen=None):
+        restarts.append(dead_screen)
+
+    assert _step(cap, restarts) == {"action": "not_found", "number": "882580"}
+    assert _step(cap, restarts) == {"action": "unavailable", "number": "882580"}
+    assert len(restarts) == 1
+
+    # Siguientes vueltas dentro de 20 min: no vuelve a reiniciar aunque el reinicio tuvo éxito.
+    clock["now"] += 600.0
+    assert _step(cap, restarts) == {"action": "unavailable", "number": "882580"}
+    assert _step(cap, restarts) == {"action": "unavailable", "number": "882580"}
+    assert len(restarts) == 1
+
+    # Pasados los 20 min, se permite un nuevo reinicio.
+    clock["now"] += 601.0
+    assert _step(cap, restarts) == {"action": "unavailable", "number": "882580"}
+    assert len(restarts) == 2
