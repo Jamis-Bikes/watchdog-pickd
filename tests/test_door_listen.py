@@ -864,6 +864,51 @@ def test_alternating_order_same_20_rows_does_not_loop_and_throttles_to_poll_sec(
     assert client.rpc_calls == 5
 
 
+def test_app_shutdown_order_signals_workers_then_listener_then_joins(monkeypatch, caplog):
+    import logging
+
+    import app as appmod
+    import auto_update
+
+    order: list[str] = []
+
+    class _FakeThread:
+        def __init__(self, name: str):
+            self.name = name
+
+        def join(self, timeout=None):
+            order.append(f"join:{self.name}")
+
+        def is_alive(self):
+            return False
+
+    monkeypatch.setattr(door, "signal_stop_door", lambda: order.append("signal:door"))
+    monkeypatch.setattr(appmod, "stop_auto_scanner", lambda: order.append("signal:scanner"))
+    monkeypatch.setattr(auto_update, "stop_auto_update", lambda: order.append("signal:update"))
+    monkeypatch.setattr(
+        work_listener,
+        "stop_listener",
+        lambda timeout=None: order.append("stop:listener") or False,
+    )
+    monkeypatch.setattr(door, "_thread", _FakeThread("door"))
+    monkeypatch.setattr(auto_scanner, "_thread", _FakeThread("scanner"))
+    monkeypatch.setattr(auto_update, "_thread", _FakeThread("update"))
+
+    caplog.set_level(logging.WARNING, logger="pickd-app")
+    appmod.shutdown_services(timeout=1.0)
+
+    assert order == [
+        "signal:door",
+        "signal:scanner",
+        "signal:update",
+        "stop:listener",
+        "join:door",
+        "join:scanner",
+        "join:update",
+    ]
+    assert "work_listener did not stop" in caplog.text
+
+
 def test_35_order_requests_full_started_result_cycle_drains_remaining_15(monkeypatch):
     from datetime import datetime, timezone
 

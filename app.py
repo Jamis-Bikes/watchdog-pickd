@@ -28,6 +28,7 @@ import os
 import signal
 import subprocess
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -35,11 +36,14 @@ from dotenv import load_dotenv
 
 load_dotenv()  # must run before importing modules that read env at import time
 
+import auto_scanner  # noqa: E402
 import auto_update  # noqa: E402
 import door  # noqa: E402
+import work_listener  # noqa: E402
 from auto_scanner import start_auto_scanner, stop_auto_scanner  # noqa: E402
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s  %(message)s", datefmt="%H:%M:%S")
+log = logging.getLogger("pickd-app")
 
 
 def _build_version() -> str:
@@ -105,6 +109,29 @@ def make_server(port: int = PORT) -> ThreadingHTTPServer:
     return ThreadingHTTPServer(("127.0.0.1", port), Handler)
 
 
+def shutdown_services(*, timeout: float = 6.0) -> None:
+    """Stop all workers in order: signal everyone, stop listener, then join threads."""
+    door.signal_stop_door()
+    stop_auto_scanner()
+    auto_update.stop_auto_update()
+
+    if not work_listener.stop_listener(timeout=timeout):
+        log.warning("app: work_listener did not stop within %.1fs", timeout)
+
+    deadline = time.monotonic() + max(0.0, timeout)
+    for name, thread in (
+        ("door", door._thread),
+        ("auto-scanner", auto_scanner._thread),
+        ("auto-update", auto_update._thread),
+    ):
+        if thread is None or thread is threading.current_thread():
+            continue
+        remaining = max(0.0, deadline - time.monotonic())
+        thread.join(timeout=remaining)
+        if thread.is_alive():
+            log.warning("app: %s thread did not stop within %.1fs", name, timeout)
+
+
 def run() -> None:
     start_auto_scanner()
     # A merge to main is the deploy: this watches origin and runs update.sh, but
@@ -130,9 +157,7 @@ def run() -> None:
         pass
     finally:
         server.server_close()
-        door.stop_door()
-        auto_update.stop_auto_update()
-        stop_auto_scanner()
+        shutdown_services()
 
 
 if __name__ == "__main__":

@@ -1284,9 +1284,23 @@ def start_door() -> None:
     _thread.start()
 
 
-def stop_door() -> None:
-    import work_listener
-
-    work_listener.stop_listener()
+def signal_stop_door() -> None:
     _stop.set()
     auto_scanner_events().set()
+
+
+def join_door(*, timeout: float = 5.0) -> bool:
+    t = _thread
+    if t is not None and t is not threading.current_thread():
+        t.join(timeout=timeout)
+    return t is None or not t.is_alive()
+
+
+def stop_door(*, timeout: float = 6.0) -> None:
+    import work_listener
+
+    signal_stop_door()
+    if not work_listener.stop_listener(timeout=timeout):
+        log.warning("door: work_listener did not stop within %.1fs", timeout)
+    if not join_door(timeout=timeout):
+        log.warning("door: thread did not stop within %.1fs", timeout)
