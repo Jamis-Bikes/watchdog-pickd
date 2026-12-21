@@ -747,3 +747,114 @@ def test_stock_reread_reverts_to_short_ttl_on_rpc_404_and_rpc_error(monkeypatch,
     mono["t"] = 135.0
     assert stock_reread.active(_FlagClient()) is False
     assert reads == [135.0]
+
+
+def test_drain_hitting_max_passes_keeps_work_poll_pending_and_continues(monkeypatch):
+    monkeypatch.setattr(work_listener, "listening", lambda: True)
+    monkeypatch.setattr(door, "MAX_DRAIN_PASSES", 2)
+    monkeypatch.setattr(door, "heartbeat", lambda c, v: None)
+    monkeypatch.setattr(door, "recover_stuck", lambda c: 0)
+    monkeypatch.setattr(door, "drain_order_request_events", lambda c: 0)
+    monkeypatch.setattr(door, "recover_stuck_requests", lambda c: 0)
+    monkeypatch.setattr(
+        door,
+        "reconcile",
+        lambda c: {"published": 0, "unchanged": 0, "skipped": 0, "failed": 0},
+    )
+    sent: list[str] = []
+    monkeypatch.setattr(
+        door,
+        "send_one",
+        lambda c, row, **kw: sent.append(row["order_number"]) or {"action": "sent"},
+    )
+    client = _ScriptedRpcClient(
+        [
+            {
+                "captures_requested": [_capture(i) for i in range(1, 21)],
+                "order_requests_queued": [],
+            },
+            {
+                "captures_requested": [_capture(i) for i in range(21, 41)],
+                "order_requests_queued": [],
+            },
+            {"captures_requested": [_capture(41)], "order_requests_queued": []},
+        ]
+    )
+    state = _base_state(last_poll_work=100.0, work_poll_pending=False)
+
+    work_listener.notify_event.set()
+    door._run_loop_tick(client, "v1", state, now_mono=110.0)
+    assert client.rpc_calls == 2
+    assert len(sent) == 40
+    assert state["work_poll_pending"] is True
+    assert door._next_wait_delay(state, now_mono=110.0, is_listening=True) == 0.0
+
+    # Next tick (no notify, before 300 s) continues immediately and drains #41.
+    door._run_loop_tick(client, "v1", state, now_mono=110.0)
+    assert client.rpc_calls == 3
+    assert len(sent) == 41 and sent[-1] == "41"
+    assert state["work_poll_pending"] is False
+    assert door._next_wait_delay(state, now_mono=110.0, is_listening=True) > 0.0
+
+
+def test_35_order_requests_full_started_result_cycle_drains_remaining_15(monkeypatch):
+    from datetime import datetime, timezone
+
+    from test_bay2_poll_work import FakeSupabase
+
+    now = datetime(2026, 12, 14, 15, 0, tzinfo=timezone.utc)
+    order_reqs = [
+        {
+            "id": i,
+            "order_number": str(880000 + i),
+            "status": "queued",
+            "attempts": 0,
+            "started_at": None,
+            "requested_at": now.isoformat(),
+            "purpose": "search",
+        }
+        for i in range(1, 36)
+    ]
+    client = FakeSupabase(order_requests=order_reqs, now=now)
+    monkeypatch.setattr(work_listener, "listening", lambda: True)
+    monkeypatch.setattr(door, "heartbeat", lambda c, v: None)
+    monkeypatch.setattr(door, "recover_stuck", lambda c: 0)
+    monkeypatch.setattr(door, "recover_stuck_requests", lambda c: 0)
+    monkeypatch.setattr(
+        door,
+        "reconcile",
+        lambda c: {"published": 0, "unchanged": 0, "skipped": 0, "failed": 0},
+    )
+
+    state = _base_state(last_poll_work=100.0, work_poll_pending=False)
+    work_listener.notify_event.set()
+    door._run_loop_tick(client, "v1", state, now_mono=110.0)
+
+    # First batch brings 20 rows and marks truncated.
+    assert [r["id"] for r in auto_scanner._req_queue] == list(range(1, 21))
+    assert state["order_requests_truncated"] is True
+
+    # Real scanner cycle: take each of the 20 queued rows, post started -> result.
+    while auto_scanner._req_queue:
+        req = auto_scanner._take_request()
+        assert req is not None
+        auto_scanner._post_request_event(
+            {"kind": "started", "id": req["id"], "order_number": req["order_number"]}
+        )
+        auto_scanner._post_request_event(
+            {
+                "kind": "result",
+                "id": req["id"],
+                "order_number": req["order_number"],
+                "outcome": "not_in_as400",
+            }
+        )
+        auto_scanner._request_done()
+
+    # Next tick (NO new notify, well before 300 s) drains the events into DB and
+    # automatically fetches the remaining 15 queued rows.
+    door._run_loop_tick(client, "v1", state, now_mono=120.0)
+    assert [r["id"] for r in auto_scanner._req_queue] == list(range(21, 36))
+    assert state["order_requests_truncated"] is False
+    closed = [r for r in client.tables["as400_order_requests"] if r["status"] == "not_in_as400"]
+    assert len(closed) == 20

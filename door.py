@@ -962,7 +962,7 @@ def _scanner_queue_nonempty() -> bool:
         return bool(auto_scanner._req_queue)
 
 
-def _poll_and_drain_work(client, state: dict, *, req_ok: bool, is_listening: bool) -> int:
+def _poll_and_drain_work(client, state: dict, *, req_ok: bool, is_listening: bool) -> bool:
     """Call `bay2_poll_work` and drain while either list hits its `LIMIT 20`.
 
     `poll_requests` moves captures out of `requested` synchronously, so repeating
@@ -970,6 +970,9 @@ def _poll_and_drain_work(client, state: dict, *, req_ok: bool, is_listening: boo
     memory (they stay `queued` in Postgres until the scanner takes them), so we
     stop if a saturated side returns the exact same batch twice and mark
     `order_requests_truncated` to re-poll once the local queue empties.
+
+    Returns False when `MAX_DRAIN_PASSES` was exhausted with saturated work still
+    remaining, so the loop keeps `work_poll_pending` and continues next tick.
     """
     import stock_reread
 
@@ -996,7 +999,7 @@ def _poll_and_drain_work(client, state: dict, *, req_ok: bool, is_listening: boo
             if _run_order_requests_step(state, lambda: poll_order_requests(client)) and req_ok:
                 state["requests_failing"] = False
             state["order_requests_truncated"] = False
-            return passes
+            return True
 
         if state.get("poll_work_missing"):
             log.info("door: bay2_poll_work RPC is active again")
@@ -1019,7 +1022,7 @@ def _poll_and_drain_work(client, state: dict, *, req_ok: bool, is_listening: boo
         req_saturated = len(queued) >= POLL_WORK_LIMIT
         if not (cap_saturated or req_saturated):
             state["order_requests_truncated"] = False
-            return passes
+            return True
 
         cap_key = tuple(str(r.get("order_number")) for r in captures)
         req_key = tuple((r.get("id"), str(r.get("order_number"))) for r in queued)
@@ -1028,14 +1031,14 @@ def _poll_and_drain_work(client, state: dict, *, req_ok: bool, is_listening: boo
         )
         if not made_progress:
             state["order_requests_truncated"] = req_saturated
-            return passes
+            return True
 
         prev_cap_key = cap_key if cap_saturated else None
         prev_req_key = req_key if req_saturated else None
 
     log.warning("door: bay2_poll_work drain hit %d passes — yielding until next tick", passes)
     state["order_requests_truncated"] = req_saturated
-    return passes
+    return False
 
 
 def _next_wait_delay(
@@ -1048,6 +1051,8 @@ def _next_wait_delay(
     """Seconds the door loop should sleep before its next tick."""
     if not is_listening or state.get("poll_work_missing"):
         return _until_open(poll_sec(now), now)
+    if state.get("work_poll_pending"):
+        return 0.0
 
     intervals = (
         ("last_poll_work", listen_safety_sec()),
@@ -1129,8 +1134,8 @@ def _run_loop_tick(client, version: str, state: dict, *, now_mono: float | None 
         # Keep the pending flag until the full drain completes without error so a
         # transient RPC failure retries right after backoff instead of waiting 300 s.
         state["work_poll_pending"] = True
-        _poll_and_drain_work(client, state, req_ok=req_ok, is_listening=is_listening)
-        state["work_poll_pending"] = False
+        completed = _poll_and_drain_work(client, state, req_ok=req_ok, is_listening=is_listening)
+        state["work_poll_pending"] = not completed
         state["last_poll_work"] = tick_mono if now_mono is not None else time.monotonic()
 
     if _due(state["last_reconcile"], tick_mono, reconcile_sec(), slack=0.5):
@@ -1183,7 +1188,7 @@ def _loop() -> None:
                 client = get_client()
             _run_loop_tick(client, version, state)
             failures = 0
-            if work_listener.has_pending_notify():
+            if work_listener.has_pending_notify() or state.get("work_poll_pending"):
                 delay = 0.0
             else:
                 delay = _next_wait_delay(
