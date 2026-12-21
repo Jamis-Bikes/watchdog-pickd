@@ -1041,14 +1041,9 @@ def serve_request(
         except OrderVoidSkip:
             return result("void", "request_closed")
         except OrderNotFound as e:
-            alive = _session_proven_alive()
-            if alive is not None:
-                log.info(
-                    "auto-scan: #%s Invalid aceptado (sesión probada viva con #%s)",
-                    number,
-                    alive,
-                )
-                return result("not_in_as400", "request_closed", f"#{alive} opens")
+            # La caché de «sesión probada viva» es sólo para el barrido: una
+            # petición de PickD siempre confirma con la conocida y reteclea antes
+            # de contestar not_in_as400 (hallazgo 1 de la segunda revisión).
             status, known, probe_err = _probe_known_order(number, driver, capture_fn)
             if status == "no_known":
                 log.warning(

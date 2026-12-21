@@ -33,10 +33,10 @@ Daemon de la MacBook de Bay 2 que maneja el AS400 (Mocha TN5250) para PickD: cap
 > «Not in AS400». La única señal es la prueba con la última orden capturada (`_probe_known_order`,
 > no «pantalla sin cambio», porque el AS400 repinta un `Invalid` idéntico al limpiar el campo):
 > (1) `is_empty_order_search_screen` excluye `Invalid`, así que nunca se aparca;
-> (2) en el barrido se prueba a partir del segundo `not_found` seguido del mismo número y en
-> `serve_request` siempre — si la conocida abre, la sesión queda marcada viva
-> `SESSION_PROVEN_ALIVE_SEC` (= `NOT_FOUND_WAIT_SEC`) y en `serve_request` se reteclea una vez el
-> número antes de contestar `not_in_as400`;
+> (2) en el barrido se prueba a partir del segundo `not_found` seguido del mismo número (y si la
+> conocida abre, la sesión queda marcada viva `SESSION_PROVEN_ALIVE_SEC`, por defecto
+> `NOT_FOUND_WAIT_SEC`, sólo para el barrido); en `serve_request` **siempre** se prueba en el
+> momento y, si la conocida abre, se reteclea una vez el número antes de contestar `not_in_as400`;
 > (3) sin orden conocida con la que probar nunca se reinicia (barrido → `not_found`, petición →
 > `retry`/`incomplete` hasta fallar al 3er intento);
 > (4) si la prueba falla de verdad, el reinicio se decide con la última pantalla vista en la
