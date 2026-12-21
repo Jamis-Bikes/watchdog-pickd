@@ -73,6 +73,7 @@ def test_exact_60_minute_boundary():
 @pytest.mark.parametrize(
     "bad_value",
     [
+        None,
         "",
         "not-a-date",
         "2026-13-45T99:99:99Z",
@@ -90,3 +91,14 @@ def test_unreadable_requested_at_is_skipped_and_logged(bad_value, caplog):
     assert "unreadable requested_at" in caplog.text
     if isinstance(bad_value, str) and bad_value:
         assert bad_value not in caplog.text
+
+
+def test_missing_requested_at_key_is_skipped_and_logged(caplog):
+    caplog.set_level(logging.WARNING, logger="pickd-auto-scan")
+    auto_scanner.set_request_queue([{"id": 10, "order_number": "880010"}])
+
+    assert auto_scanner._take_request(now=NOW) is None
+    assert auto_scanner._req_current is None
+    assert auto_scanner._req_events == []
+    assert auto_scanner._request.is_set() is False
+    assert "unreadable requested_at" in caplog.text

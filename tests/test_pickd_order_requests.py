@@ -204,7 +204,11 @@ def test_an_interrupted_capture_goes_back_to_the_queue(err, action):
 
 
 def test_the_queue_mirrors_the_database_and_skips_what_is_in_hand():
-    rows = [{"id": 1, "order_number": "881001"}, {"id": 2, "order_number": "881002"}]
+    fresh = datetime.now(timezone.utc).isoformat()
+    rows = [
+        {"id": 1, "order_number": "881001", "requested_at": fresh},
+        {"id": 2, "order_number": "881002", "requested_at": fresh},
+    ]
     assert auto_scanner.set_request_queue(rows) == 2
     assert auto_scanner._request.is_set()
     first = auto_scanner._take_request()
@@ -257,7 +261,15 @@ def _run_loop_for(seconds):
 def test_with_somebody_on_bay_2_a_request_waits(monkeypatch):
     idle = {"v": 3.0}  # el ratón se movió hace 3 s
     served, swept = _loop_harness(monkeypatch, idle)
-    auto_scanner.set_request_queue([{"id": 1, "order_number": "881500"}])
+    auto_scanner.set_request_queue(
+        [
+            {
+                "id": 1,
+                "order_number": "881500",
+                "requested_at": datetime.now(timezone.utc).isoformat(),
+            }
+        ]
+    )
 
     _run_loop_for(0.3)
 
@@ -268,7 +280,15 @@ def test_with_somebody_on_bay_2_a_request_waits(monkeypatch):
 def test_a_request_goes_before_the_sweep(monkeypatch):
     idle = {"v": 120.0}
     served, swept = _loop_harness(monkeypatch, idle)
-    auto_scanner.set_request_queue([{"id": 1, "order_number": "881500"}])
+    auto_scanner.set_request_queue(
+        [
+            {
+                "id": 1,
+                "order_number": "881500",
+                "requested_at": datetime.now(timezone.utc).isoformat(),
+            }
+        ]
+    )
 
     _run_loop_for(0.3)
 
