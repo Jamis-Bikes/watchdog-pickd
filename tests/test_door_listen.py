@@ -1091,7 +1091,7 @@ def test_35_order_requests_full_started_result_cycle_drains_remaining_15(monkeyp
     assert state["work_poll_pending"] is False
 
 
-def test_expired_order_request_discarded_locally_and_rejected_by_opening_update(monkeypatch):
+def test_expired_order_request_discarded_locally_before_typing(monkeypatch):
     from datetime import datetime, timedelta, timezone
 
     from test_bay2_poll_work import FakeSupabase
@@ -1137,15 +1137,6 @@ def test_expired_order_request_discarded_locally_and_rejected_by_opening_update(
     assert auto_scanner._req_current is None
     assert auto_scanner._req_events == []
     assert auto_scanner._request.is_set() is False
-
-    # Even if a `started` event reached the door at 63 min, the UPDATE filters requested_at.
-    out = door.resolve_order_request(
-        client,
-        {"kind": "started", "id": 1, "order_number": "880001"},
-        now=t_1004,
-    )
-    assert out == "not queued"
-    assert client.tables["as400_order_requests"][0]["status"] == "queued"
 
     # Mixed queue: skips expired entry and returns the still-valid one.
     auto_scanner.set_request_queue(

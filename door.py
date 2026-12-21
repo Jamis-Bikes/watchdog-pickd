@@ -736,7 +736,6 @@ def resolve_order_request(client, event: dict, *, now=None, publish_fn=None, sen
     number = event.get("order_number")
 
     if event["kind"] == "started":
-        since = datetime.fromtimestamp(now.timestamp() - REQUEST_EXPIRE_SEC, tz=timezone.utc)
         took = (
             client.table("as400_order_requests")
             .update(
@@ -749,7 +748,6 @@ def resolve_order_request(client, event: dict, *, now=None, publish_fn=None, sen
             )
             .eq("id", rid)
             .eq("status", "queued")
-            .gte("requested_at", _iso(since))
             .execute()
         ).data
         if not took:
@@ -1081,10 +1079,7 @@ def _run_loop_tick(
         )
 
     def _drain_and_recover() -> None:
-        if now is not None:
-            drain_order_request_events(client, now=now)
-        else:
-            drain_order_request_events(client)
+        drain_order_request_events(client)
         if recover_due:
             recover_stuck_requests(client)
             state["last_recover_requests"] = tick_mono
