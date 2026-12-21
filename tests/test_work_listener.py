@@ -379,3 +379,127 @@ def test_never_logs_db_url_or_password(caplog):
     assert kv_secret not in text
     assert FAKE_URL not in text
     assert "<redacted>" in text
+
+
+def test_hung_select_1_blocking_connection_times_out_and_drops_listening():
+    import threading
+
+    block = threading.Event()
+    conns: list[FakeConn] = []
+    waits: list[float] = []
+    wakes: list[bool] = []
+    listener_ref: list[WorkListener] = []
+    mono = iter([0.0, 200.0])
+    current = 200.0
+
+    def mono_fn():
+        nonlocal current
+        current = next(mono, current)
+        return current
+
+    def execute_fn(sql):
+        if sql == "SELECT 1":
+            block.wait(5.0)
+
+    def connect_fn(url, cert):
+        c = FakeConn(execute_fn=execute_fn)
+        conns.append(c)
+        return c
+
+    listener = WorkListener(
+        url=FAKE_URL,
+        cert_path=work_listener.DEFAULT_CA_CERT_PATH,
+        connect_fn=connect_fn,
+        now_fn=lambda: DAY_UTC,
+        monotonic_fn=mono_fn,
+        wait_fn=lambda d: waits.append(d),
+        on_wake=lambda: wakes.append(listener_ref[0].listening()),
+        ping_interval_sec=180.0,
+        query_timeout_sec=0.05,
+    )
+    listener_ref.append(listener)
+
+    try:
+        listener.run(max_cycles=1)
+    finally:
+        block.set()
+
+    assert len(conns) == 1
+    assert conns[0].executed == ["LISTEN bay2_work", "SELECT 1"]
+    assert conns[0].closed is True
+    assert listener.listening() is False
+    assert wakes == [True, False]
+    assert waits == [1.0]
+
+
+def test_hung_notifies_blocking_connection_times_out_and_drops_listening():
+    import threading
+
+    block = threading.Event()
+    conns: list[FakeConn] = []
+    waits: list[float] = []
+    wakes: list[bool] = []
+    listener_ref: list[WorkListener] = []
+
+    def notifies_fn(*, timeout=None, stop_after=None):
+        block.wait(5.0)
+        return iter(())
+
+    def connect_fn(url, cert):
+        c = FakeConn(notifies_fn=notifies_fn)
+        conns.append(c)
+        return c
+
+    listener = WorkListener(
+        url=FAKE_URL,
+        cert_path=work_listener.DEFAULT_CA_CERT_PATH,
+        connect_fn=connect_fn,
+        now_fn=lambda: DAY_UTC,
+        monotonic_fn=lambda: 0.0,
+        wait_fn=lambda d: waits.append(d),
+        on_wake=lambda: wakes.append(listener_ref[0].listening()),
+        notify_timeout_sec=0.02,
+        query_timeout_sec=0.05,
+    )
+    listener_ref.append(listener)
+
+    try:
+        listener.run(max_cycles=1)
+    finally:
+        block.set()
+
+    assert len(conns) == 1
+    assert conns[0].closed is True
+    assert listener.listening() is False
+    assert wakes == [True, False]
+    assert waits == [1.0]
+
+
+def test_shutdown_fd_unblocks_real_blocked_tcp_socket():
+    import socket
+    import threading
+
+    srv = socket.create_server(("127.0.0.1", 0))
+    port = srv.getsockname()[1]
+    cli = socket.create_connection(("127.0.0.1", port))
+    peer, _ = srv.accept()
+    unblocked = threading.Event()
+    seen = []
+
+    def reader():
+        try:
+            seen.append(cli.recv(64))
+        finally:
+            unblocked.set()
+
+    t = threading.Thread(target=reader, daemon=True)
+    t.start()
+    try:
+        assert not unblocked.wait(0.05)
+        work_listener._shutdown_fd(cli.fileno())
+        assert unblocked.wait(1.0)
+        assert seen == [b""]
+    finally:
+        cli.close()
+        peer.close()
+        srv.close()
