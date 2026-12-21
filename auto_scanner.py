@@ -711,11 +711,16 @@ def run_scan_step(
             known,
             probe_err,
         )
-        outcome, _ = _after_invalid_failure(
+        outcome, parked = _after_invalid_failure(
             driver, probe_err or e, n, "sweep", restart_fn=restart_fn
         )
         if outcome != "restarted":
-            return {"action": "incomplete", "number": str(n)}
+            return {
+                "action": "incomplete",
+                "number": str(n),
+                "as400_ok": False,
+                "as400_parked": parked,
+            }
     except AS400ManualLoginRequired:
         _clear_session_alive()
         return {"action": "unavailable", "number": str(n)}
@@ -779,10 +784,15 @@ def run_scan_step(
             known,
             probe_err,
         )
-        _after_invalid_failure(
+        _, parked = _after_invalid_failure(
             driver, probe_err or e2, n, "sweep", restart_fn=restart_fn, allow_restart=False
         )
-        return {"action": "incomplete", "number": str(n)}
+        return {
+            "action": "incomplete",
+            "number": str(n),
+            "as400_ok": False,
+            "as400_parked": parked,
+        }
     except AS400SessionClosed as e2:
         _clear_session_alive()
         parked = _park_if_session_fine(n, e2, driver, capture_fn, start=start)
@@ -1084,7 +1094,14 @@ def serve_request(
         }
     )
 
-    def result(outcome: str, action: str, detail: str | None = None) -> dict:
+    def result(
+        outcome: str,
+        action: str,
+        detail: str | None = None,
+        *,
+        as400_ok: bool | None = None,
+        as400_parked: str | None = None,
+    ) -> dict:
         _post_request_event(
             {
                 "kind": "result",
@@ -1096,7 +1113,12 @@ def serve_request(
             }
         )
         log.info("auto-scan: PickD asked for #%s — %s", number, outcome)
-        return {"action": action, "number": number, "request": outcome}
+        res = {"action": action, "number": number, "request": outcome}
+        if as400_ok is not None:
+            res["as400_ok"] = as400_ok
+            if not as400_ok:
+                res["as400_parked"] = as400_parked
+        return res
 
     try:
         try:
@@ -1134,8 +1156,16 @@ def serve_request(
                 except OrderVoidSkip:
                     return result("void", "request_closed")
                 except CaptureError as e2:
-                    _after_invalid_failure(driver, e2, number, "request", restart_fn=restart_fn)
-                    return result("retry", "incomplete", f"{type(e2).__name__}: {e2}"[:300])
+                    outcome, parked = _after_invalid_failure(
+                        driver, e2, number, "request", restart_fn=restart_fn
+                    )
+                    return result(
+                        "retry",
+                        "incomplete",
+                        f"{type(e2).__name__}: {e2}"[:300],
+                        as400_ok=(outcome == "restarted"),
+                        as400_parked=parked,
+                    )
             else:
                 log.warning(
                     "auto-scan: #%s dice Invalid pero #%s tampoco abre: sesión caída (%s)",
@@ -1143,10 +1173,16 @@ def serve_request(
                     known,
                     probe_err,
                 )
-                _after_invalid_failure(
+                outcome, parked = _after_invalid_failure(
                     driver, probe_err or e, number, "request", restart_fn=restart_fn
                 )
-                return result("retry", "incomplete", f"session: {e}"[:300])
+                return result(
+                    "retry",
+                    "incomplete",
+                    f"session: {e}"[:300],
+                    as400_ok=(outcome == "restarted"),
+                    as400_parked=parked,
+                )
         except AS400SessionClosed as e:
             _clear_session_alive()
             dead_screen = getattr(e, "screen", None)
@@ -1767,10 +1803,12 @@ def _loop() -> None:
                 _manual_pass.clear()
             action = res["action"]
             wait = _wait_for(action)
-            # Health beacon: every non-unavailable step means AS400 answered
-            # (a not_found is still a response — "invalid order number").
-            note_as400(action != "unavailable")
-            if action != "unavailable":
+            # Health beacon: separated from automatic recovery so a post-Invalid
+            # blocked/failed step (action="incomplete", as400_ok=False) still marks
+            # the AS400 unhealthy instead of resetting the outage beacon.
+            as400_ok = res.get("as400_ok", action != "unavailable")
+            note_as400(as400_ok, res.get("as400_parked") if not as400_ok else None)
+            if as400_ok:
                 _unavailable_since = None
                 _unavailable_shouted = False
                 _operator_since = None

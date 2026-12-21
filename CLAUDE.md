@@ -40,11 +40,14 @@ Daemon de la MacBook de Bay 2 que maneja el AS400 (Mocha TN5250) para PickD: cap
 > el número antes de contestar `not_in_as400`;
 > (3) sin orden conocida con la que probar nunca se reinicia (barrido → `not_found`, petición →
 > `retry`/`incomplete` hasta fallar al 3er intento);
-> (4) si la prueba falla de verdad, el reinicio se decide con la última pantalla vista en la
-> prueba (respetando `blocks_restart` y `OPERATOR_SCREENS`) y con tope de 1 intento de reinicio por
-> número cada 20 min (`SCAN_INVALID_RESTART_COOLDOWN_SEC`), salga bien o mal; si un freno o el
-> enfriamiento bloquean el reinicio (o éste falla), devuelve `incomplete` (o `retry`/`incomplete` en
-> petición) para no disparar `_recover_unavailable` ni `bootstrap_session`.
+> (4) cualquier fallo posterior a un `Invalid` (prueba con la conocida, aunque sea `CaptureError`
+> tras F5 sin `.screen`, o retecleo de la petición) pasa por un único punto de decisión
+> (`_after_invalid_failure`), que **relee la pantalla actual** del terminal (si la lectura falla,
+> se trata como bloqueado), aplica `blocks_restart`, `OPERATOR_SCREENS`, backoff y tope de 1 intento
+> de reinicio por número cada 20 min (`SCAN_INVALID_RESTART_COOLDOWN_SEC`), salga bien o mal. Desde
+> ahí nunca sale `unavailable`: devuelve `incomplete` (o `retry`/`incomplete` en petición) con
+> `as400_ok=False` y `as400_parked` para que el latido no marque el AS400 sano sin disparar
+> `_recover_unavailable` ni `bootstrap_session`.
 
 > **Una orden pedida desde la búsqueda de PickD se teclea antes que el barrido, sin mover el
 > cursor (5 nov 2026, PR 2 de `docs/prds/ask-as400-from-search.md` en pickd-docs).** El board deja una
