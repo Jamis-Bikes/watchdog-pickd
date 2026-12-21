@@ -1059,30 +1059,50 @@ def serve_request(
                 return result("retry", "incomplete", "no known order to confirm Invalid")
             if status == "alive":
                 _note_session_alive(known)
-                log.info("auto-scan: #%s Invalid confirmado (#%s abre)", number, known)
-                return result("not_in_as400", "request_closed", f"#{known} opens")
-            _clear_session_alive()
-            log.warning(
-                "auto-scan: #%s dice Invalid pero #%s tampoco abre: sesión caída (%s)",
-                number,
-                known,
-                probe_err,
-            )
-            # La prueba falló de verdad: decidimos el reinicio con la pantalla
-            # de la prueba (nunca el Invalid original) y respetamos el tope por
-            # número (1 cada 20 min).
-            probe_screen = getattr(probe_err, "screen", None)
-            rem = _invalid_restart_remaining(number)
-            if rem > 0:
+                # Abrir la conocida sólo prueba que el terminal responde ahora, no
+                # que procesó la consulta anterior (hallazgo 3 de Codex): retecleamos
+                # una vez antes de cerrar como not_in_as400.
                 log.info(
-                    "auto-scan: invalid restart cooldown active (%.0fs remaining) — "
-                    "skipping Cmd+N for #%s",
-                    rem,
+                    "auto-scan: #%s sesión viva (#%s abre) — reintentando #%s antes de descartar",
+                    number,
+                    known,
                     number,
                 )
-            elif _restart_dead_session(number, driver, probe_screen, restart_fn, probe_err):
-                _record_invalid_restart(number)
-            return result("retry", "unavailable", f"session: {e}"[:300])
+                try:
+                    text = capture_fn(number, driver)
+                except OrderNotFound:
+                    log.info("auto-scan: #%s Invalid confirmado (#%s abre)", number, known)
+                    return result("not_in_as400", "request_closed", f"#{known} opens")
+                except OrderVoidSkip:
+                    return result("void", "request_closed")
+                except (AS400SessionClosed, AS400Disconnected, AS400ManualLoginRequired) as e2:
+                    _clear_session_alive()
+                    return result("retry", "unavailable", f"{type(e2).__name__}: {e2}"[:300])
+                except CaptureError as e2:
+                    return result("retry", "incomplete", f"{type(e2).__name__}: {e2}"[:300])
+            else:
+                _clear_session_alive()
+                log.warning(
+                    "auto-scan: #%s dice Invalid pero #%s tampoco abre: sesión caída (%s)",
+                    number,
+                    known,
+                    probe_err,
+                )
+                # La prueba falló de verdad: decidimos el reinicio con la pantalla
+                # de la prueba (nunca el Invalid original) y respetamos el tope por
+                # número (1 cada 20 min).
+                probe_screen = getattr(probe_err, "screen", None)
+                rem = _invalid_restart_remaining(number)
+                if rem > 0:
+                    log.info(
+                        "auto-scan: invalid restart cooldown active (%.0fs remaining) — "
+                        "skipping Cmd+N for #%s",
+                        rem,
+                        number,
+                    )
+                elif _restart_dead_session(number, driver, probe_screen, restart_fn, probe_err):
+                    _record_invalid_restart(number)
+                return result("retry", "unavailable", f"session: {e}"[:300])
         except AS400SessionClosed as e:
             _clear_session_alive()
             dead_screen = getattr(e, "screen", None)

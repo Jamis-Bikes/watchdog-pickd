@@ -67,9 +67,7 @@ SIGN_ON_SCREEN = (
 )
 
 CUSTOMER_DISPLAY_SCREEN = (
-    "                           CUSTOMER DISPLAY\n"
-    " Customer: 0003574 00\n"
-    " Phone: 555-1234\n"
+    "                           CUSTOMER DISPLAY\n Customer: 0003574 00\n Phone: 555-1234\n"
 )
 
 
@@ -236,7 +234,7 @@ def test_serve_request_invalid_and_known_opens_confirms_not_in_as400(caplog, mon
         "number": "882580",
         "request": "not_in_as400",
     }
-    assert asked == ["882580", "882579"]
+    assert asked == ["882580", "882579", "882580"]
     assert restarts == []
     assert _cursor_text(monkeypatch) == before
     assert "#882580 Invalid confirmado (#882579 abre)" in caplog.text
@@ -254,7 +252,9 @@ def test_serve_request_invalid_without_known_order_does_not_say_not_in_as400(cap
     assert r["request"] == "retry"
     assert r["action"] == "incomplete"
     assert restarts == []
-    assert "no hay otra orden conocida para confirmar — vuelve a la cola sin reinicio" in caplog.text
+    assert (
+        "no hay otra orden conocida para confirmar — vuelve a la cola sin reinicio" in caplog.text
+    )
 
 
 def test_serve_request_invalid_same_as_latest_known_does_not_reprobe_itself():
@@ -508,20 +508,82 @@ def test_serve_request_reuses_proven_alive_cache_until_expired(monkeypatch):
 
     r1 = _serve("882580", cap, restarts, rid=1)
     assert r1["request"] == "not_in_as400"
-    assert asked == ["882580", "882579"]
+    assert asked == ["882580", "882579", "882580"]
 
     # Dentro de SESSION_PROVEN_ALIVE_SEC: no vuelve a probar #882579.
     clock["now"] += auto_scanner.SESSION_PROVEN_ALIVE_SEC - 1
     r2 = _serve("882580", cap, restarts, rid=2)
     assert r2["request"] == "not_in_as400"
-    assert asked == ["882580", "882579", "882580"]
+    assert asked == ["882580", "882579", "882580", "882580"]
 
-    # Vencida la caché: vuelve a probar #882579.
+    # Vencida la caché: vuelve a probar #882579 y reteclea #882580.
     clock["now"] += 2
     r3 = _serve("882580", cap, restarts, rid=3)
     assert r3["request"] == "not_in_as400"
-    assert asked == ["882580", "882579", "882580", "882580", "882579"]
+    assert asked == ["882580", "882579", "882580", "882580", "882580", "882579", "882580"]
     assert restarts == []
+
+
+def test_serve_request_retypes_once_after_stale_invalid_and_captures_real_order(monkeypatch):
+    """Hallazgo 3 de Codex: tras lectura vieja de Invalid y #882579 abierta, reteclea #882580."""
+    _seed_known("882579")
+    before = _cursor_text(monkeypatch)
+    asked = []
+    restarts = []
+
+    def cap(n, drv):
+        asked.append(n)
+        if n == "882580" and len(asked) == 1:
+            raise OrderNotFound("stale Invalid Order Number", screen=INVALID_ORDER_SCREEN)
+        return f"ORDER {n}"
+
+    r = _serve("882580", cap, restarts)
+
+    assert r == {"action": "captured", "number": "882580", "request": "captured"}
+    assert asked == ["882580", "882579", "882580"]
+    assert restarts == []
+    assert scanned_store.get("882580")["source"] == "pickd_request"
+    assert _cursor_text(monkeypatch) == before
+
+
+def test_serve_request_stale_invalid_real_capture_order_retypes_and_captures(monkeypatch):
+    """Igual que el anterior con capture_order real (el driver se recupera tras la 1ra lectura)."""
+    _seed_known("882579")
+    before = _cursor_text(monkeypatch)
+    restarts = []
+    drv = FakeCaptureDriver(
+        [
+            INVALID_ORDER_SCREEN,
+            INVALID_ORDER_SCREEN,  # 1er intento #882580: lectura vieja
+            EMPTY_SEARCH,
+            HEADER_882579,
+            "O R D E R   I N Q U I R Y\n Order Number: 882579\n ITEM 1\n END OF ORDER",  # prueba
+            EMPTY_SEARCH,
+            HEADER_882580,
+            ITEMS_END,  # reintento #882580: abre de verdad
+        ]
+    )
+
+    def cap_real(n, d):
+        return capture_order(n, d, page_wait=0)
+
+    r = auto_scanner.serve_request(
+        {"id": 42, "order_number": "882580", "attempts": 0},
+        drv,
+        capture_fn=cap_real,
+        preview_fn=lambda text: {
+            "order_number": "882580",
+            "customer": "BIKES AND MORE",
+            "item_count": 1,
+            "total_units": 1,
+        },
+        restart_fn=lambda d, dead_screen=None: restarts.append(dead_screen),
+    )
+
+    assert r == {"action": "captured", "number": "882580", "request": "captured"}
+    assert restarts == []
+    assert scanned_store.get("882580")["source"] == "pickd_request"
+    assert _cursor_text(monkeypatch) == before
 
 
 def test_sweep_and_request_respect_blocks_restart_from_probe_sign_on(monkeypatch):
