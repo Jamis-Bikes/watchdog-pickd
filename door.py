@@ -720,39 +720,11 @@ def _retry_or_fail(client, event: dict, now: datetime, detail) -> str:
     return row["status"]
 
 
-_rejected_lock = threading.Lock()
-_rejected_requests: set = set()
-
-
-def _mark_rejected_request(rid) -> None:
-    with _rejected_lock:
-        _rejected_requests.add(rid)
-
-
-def _clear_rejected_request(rid) -> None:
-    with _rejected_lock:
-        _rejected_requests.discard(rid)
-
-
-def _consume_rejected_request(rid) -> bool:
-    with _rejected_lock:
-        if rid not in _rejected_requests:
-            return False
-        _rejected_requests.discard(rid)
-        return True
-
-
-def _reset_rejected_requests_for_tests() -> None:
-    with _rejected_lock:
-        _rejected_requests.clear()
-
-
 def resolve_order_request(client, event: dict, *, now=None, publish_fn=None, send_fn=None) -> str:
     """Write one scanner event. Returns what the row became (for logs/tests).
 
-    `started` → opening (only from queued and < 60 min: a row the board already
-    closed or expired stays untouched, and its subsequent `result` is ignored).
-    `result` → the final state, or back to the queue. A good capture is
+    `started` → opening (only from queued: a row the board already closed stays
+    closed). `result` → the final state, or back to the queue. A good capture is
     published at once and handed to `as400_request_captured`, which decides in
     SQL — in PickD already, invoiced, held — and on `send` the door sends it in
     the act instead of waiting for the next tick.
@@ -780,33 +752,10 @@ def resolve_order_request(client, event: dict, *, now=None, publish_fn=None, sen
             .gte("requested_at", _iso(since))
             .execute()
         ).data
-        if took:
-            _clear_rejected_request(rid)
-            return "opening"
-        # Distinguish a retried `started` whose first write succeeded before a
-        # network blip from a request rejected for expiry or closure.
-        current = (
-            client.table("as400_order_requests").select("status").eq("id", rid).limit(1).execute()
-        ).data
-        if current and current[0].get("status") == "opening":
-            _clear_rejected_request(rid)
-            log.info("door: request %s (#%s) already opening — continuing", rid, number)
-            return "opening"
-        _mark_rejected_request(rid)
-        import auto_scanner
-
-        auto_scanner.mark_request_rejected(rid)
-        log.info("door: request %s (#%s) rejected (not queued or expired)", rid, number)
-        return "not queued"
-
-    if _consume_rejected_request(rid):
-        log.info(
-            "door: ignoring result (%s) for rejected request %s (#%s)",
-            event.get("outcome"),
-            rid,
-            number,
-        )
-        return "ignored"
+        if not took:
+            log.info("door: request %s (#%s) was no longer queued", rid, number)
+            return "not queued"
+        return "opening"
 
     outcome = event.get("outcome")
     if outcome in REQUEST_FINAL:
