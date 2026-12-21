@@ -1266,3 +1266,38 @@ def test_failed_scanner_event_write_retries_at_poll_sec_without_calling_rpc(monk
     assert client.rpc_calls == 0
     assert state["next_req_events_retry_at"] is None
     assert door._next_wait_delay(state, now_mono=111.0, is_listening=True) == 49.0
+
+
+def test_listen_safety_sec_never_below_poll_sec_and_avoids_zero_wait_loop(monkeypatch):
+    monkeypatch.setenv("AS400_DOOR_POLL_SEC", "30")
+    monkeypatch.setenv("AS400_DOOR_LISTEN_SAFETY_SEC", "10")
+    monkeypatch.setattr(work_listener, "listening", lambda: True)
+    monkeypatch.setattr(door, "heartbeat", lambda c, v: None)
+    monkeypatch.setattr(door, "recover_stuck", lambda c: 0)
+    monkeypatch.setattr(door, "drain_order_request_events", lambda c: 0)
+    monkeypatch.setattr(door, "recover_stuck_requests", lambda c: 0)
+    monkeypatch.setattr(
+        door,
+        "reconcile",
+        lambda c: {"published": 0, "unchanged": 0, "skipped": 0, "failed": 0},
+    )
+
+    assert door.listen_safety_sec() == 30.0
+
+    client = _ScriptedRpcClient([])
+    state = _base_state(
+        last_poll_work=100.0,
+        last_heartbeat=100.0,
+        last_reconcile=100.0,
+        last_recover_requests=100.0,
+    )
+
+    for now_mono, expected_wait in ((110.0, 20.0), (111.0, 19.0), (125.0, 5.0)):
+        door._run_loop_tick(client, "v1", state, now_mono=now_mono)
+        assert client.rpc_calls == 0
+        assert door._next_wait_delay(state, now_mono=now_mono, is_listening=True) == expected_wait
+
+    door._run_loop_tick(client, "v1", state, now_mono=130.0)
+    assert client.rpc_calls == 1
+    assert state["last_poll_work"] == 130.0
+    assert door._next_wait_delay(state, now_mono=130.0, is_listening=True) == 30.0
