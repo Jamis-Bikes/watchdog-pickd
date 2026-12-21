@@ -452,30 +452,60 @@ def test_safe_error_never_leaks_exception_message(exc, expected):
     assert out == f"{type(exc).__name__} ({expected})"
 
 
-def test_hung_select_1_blocking_connection_times_out_and_drops_listening():
+def test_listener_io_stays_single_threaded_with_tcp_keepalives_and_notify_timeout(monkeypatch):
+    """Design decision: keep all DB I/O on the listener thread (no helper I/O threads
+    or cross-thread socket shutdown). Dead connections are caught by libpq TCP
+    keepalives (30/10/3), bounded notifies(timeout=...), and periodic SELECT 1;
+    a pooler that answers keepalives but stops returning SQL is bounded by door's
+    300 s safety timeout."""
     import threading
 
-    block = threading.Event()
-    conns: list[FakeConn] = []
-    waits: list[float] = []
-    wakes: list[bool] = []
-    listener_ref: list[WorkListener] = []
+    calls = []
+
+    class FakePsycopg:
+        @staticmethod
+        def connect(url, **kwargs):
+            calls.append(kwargs)
+            return FakeConn()
+
+    monkeypatch.setattr(work_listener, "_import_psycopg", lambda: FakePsycopg)
+    work_listener.default_connect(FAKE_URL, work_listener.DEFAULT_CA_CERT_PATH)
+    assert calls[0]["keepalives"] == 1
+    assert calls[0]["keepalives_idle"] == 30
+    assert calls[0]["keepalives_interval"] == 10
+    assert calls[0]["keepalives_count"] == 3
+    assert calls[0]["connect_timeout"] == 10
+
+    seen_threads: list[tuple[str, int]] = []
     mono = iter([0.0, 200.0])
     current = 200.0
+    listener_ref: list[WorkListener] = []
 
     def mono_fn():
         nonlocal current
         current = next(mono, current)
         return current
 
-    def execute_fn(sql):
-        if sql == "SELECT 1":
-            block.wait(5.0)
+    class RecordingConn(FakeConn):
+        def execute(self, sql: str):
+            seen_threads.append((sql, threading.get_ident()))
+            if sql == "SELECT 1":
+                listener_ref[0].stop()
+            return super().execute(sql)
+
+        def notifies(self, *, timeout=None, stop_after=None):
+            seen_threads.append(("notifies", threading.get_ident()))
+            assert timeout == work_listener.NOTIFY_TIMEOUT_SEC
+            assert stop_after == 1
+            return iter(())
+
+        def close(self):
+            seen_threads.append(("close", threading.get_ident()))
+            super().close()
 
     def connect_fn(url, cert):
-        c = FakeConn(execute_fn=execute_fn)
-        conns.append(c)
-        return c
+        seen_threads.append(("connect", threading.get_ident()))
+        return RecordingConn()
 
     listener = WorkListener(
         url=FAKE_URL,
@@ -483,101 +513,31 @@ def test_hung_select_1_blocking_connection_times_out_and_drops_listening():
         connect_fn=connect_fn,
         now_fn=lambda: DAY_UTC,
         monotonic_fn=mono_fn,
-        wait_fn=lambda d: waits.append(d),
-        on_wake=lambda: wakes.append(listener_ref[0].listening()),
+        wait_fn=lambda d: None,
         ping_interval_sec=180.0,
-        query_timeout_sec=0.05,
     )
     listener_ref.append(listener)
 
-    try:
-        listener.run(max_cycles=1)
-    finally:
-        block.set()
-
-    assert len(conns) == 1
-    assert conns[0].executed == ["LISTEN bay2_work", "SELECT 1"]
-    assert conns[0].closed is True
-    assert listener.listening() is False
-    assert wakes == [True, False]
-    assert waits == [1.0]
-
-
-def test_hung_notifies_blocking_connection_times_out_and_drops_listening():
-    import threading
-
-    block = threading.Event()
-    conns: list[FakeConn] = []
-    waits: list[float] = []
-    wakes: list[bool] = []
-    listener_ref: list[WorkListener] = []
-
-    def notifies_fn(*, timeout=None, stop_after=None):
-        block.wait(5.0)
-        return iter(())
-
-    def connect_fn(url, cert):
-        c = FakeConn(notifies_fn=notifies_fn)
-        conns.append(c)
-        return c
-
-    listener = WorkListener(
-        url=FAKE_URL,
-        cert_path=work_listener.DEFAULT_CA_CERT_PATH,
-        connect_fn=connect_fn,
-        now_fn=lambda: DAY_UTC,
-        monotonic_fn=lambda: 0.0,
-        wait_fn=lambda d: waits.append(d),
-        on_wake=lambda: wakes.append(listener_ref[0].listening()),
-        notify_timeout_sec=0.02,
-        query_timeout_sec=0.05,
-    )
-    listener_ref.append(listener)
-
-    try:
-        listener.run(max_cycles=1)
-    finally:
-        block.set()
-
-    assert len(conns) == 1
-    assert conns[0].closed is True
-    assert listener.listening() is False
-    assert wakes == [True, False]
-    assert waits == [1.0]
-
-
-def test_shutdown_fd_unblocks_real_blocked_tcp_socket():
-    import socket
-    import threading
-
-    srv = socket.create_server(("127.0.0.1", 0))
-    port = srv.getsockname()[1]
-    cli = socket.create_connection(("127.0.0.1", port))
-    peer, _ = srv.accept()
-    unblocked = threading.Event()
-    seen = []
-
-    def reader():
-        try:
-            seen.append(cli.recv(64))
-        finally:
-            unblocked.set()
-
-    t = threading.Thread(target=reader, daemon=True)
+    t = threading.Thread(target=listener.run, kwargs={"max_cycles": 1})
     t.start()
-    try:
-        assert not unblocked.wait(0.05)
-        work_listener._shutdown_fd(cli.fileno())
-        assert unblocked.wait(1.0)
-        assert seen == [b""]
-    finally:
-        cli.close()
-        peer.close()
-        srv.close()
+    t.join(timeout=2.0)
+    assert not t.is_alive()
+
+    tids = {tid for _, tid in seen_threads}
+    assert tids == {t.ident}
+    assert [op for op, _ in seen_threads] == [
+        "connect",
+        "LISTEN bay2_work",
+        "notifies",
+        "SELECT 1",
+        "close",
+    ]
+    assert not any(th.name == "work-listener-io" for th in threading.enumerate())
 
 
 def test_stop_listener_waits_for_thread_before_allowing_restart(monkeypatch):
     import threading
+    import time
 
     monkeypatch.setenv("BAY2_WATCHER_DB_URL", FAKE_URL)
     monkeypatch.setattr(work_listener, "_import_psycopg", lambda: object())
@@ -589,14 +549,13 @@ def test_stop_listener_waits_for_thread_before_allowing_restart(monkeypatch):
 
     def fake_connect(url, cert):
         connect_calls["n"] += 1
-        block = threading.Event()
 
         def notifies_fn(*, timeout=None, stop_after=None):
             entered.set()
-            block.wait(5.0)
+            time.sleep(0.02)
             return iter(())
 
-        return FakeConn(notifies_fn=notifies_fn, on_close=lambda: (block.set(), closed.set()))
+        return FakeConn(notifies_fn=notifies_fn, on_close=closed.set)
 
     monkeypatch.setattr(work_listener, "default_connect", fake_connect)
 
