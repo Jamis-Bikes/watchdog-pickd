@@ -136,6 +136,34 @@ held; 8 días → archived) porque antes sólo corrían cuando alguien abría la
 `picking_lists.source` es ahora `as400` para todo lo que viene del terminal
 (`supabase_client.source_for`). Apagar todo: `AS400_DOOR=0` + restart.
 
+### Escucha en vez de sondeo cada 10 s (`work_listener.py`, 21 dic 2026)
+
+Con `BAY2_WATCHER_DB_URL` puesta y `psycopg` instalado, `work_listener.py` mantiene una
+conexión en el pooler de Supabase (puerto 5432, modo sesión, rol `bay2_watcher`) sólo de
+lunes a viernes de 06 a 19 h NY (`door.is_daytime_ny`) y ejecuta `LISTEN bay2_work`.
+
+- **Qué quita:** `door.py` pasa de ~3.450 llamadas/día a `bay2_poll_work` (casi todas vacías)
+  a unos pocos drenajes por pedido más un tope de seguridad cada 5 min
+  (`AS400_DOOR_LISTEN_SAFETY_SEC=300`, ~156 llamadas/día en las 13 h laborales). Al despertar
+  por aviso, drena completo: si `captures_requested` o `order_requests_queued` traen 20 filas
+  (`LIMIT 20`), repite hasta bajar de 20 (cortando si una cola `queued` saturada devuelve el
+  mismo lote sin progreso, y re-sondeando cuando el escáner la vacía). Una ráfaga durante el
+  procesado produce un solo drenaje extra.
+- **Degradación y horario:** fuera de horario cierra la conexión y sigue el ritmo de 300 s.
+  Tras confirmar `LISTEN` despierta una vez a `door.py` para recoger lo que llegó mientras no
+  escuchaba. Si la conexión cae (o falla `SELECT 1` de keepalive), reconecta con espera
+  exponencial 1, 2, 4… hasta 60 s mientras `door.py` vuelve a 10 s (`poll_sec()`). Sin
+  `BAY2_WATCHER_DB_URL` o sin `psycopg`, no arranca, lo loguea una vez y todo sigue como
+  antes. Nunca escribe la URL ni la contraseña en los logs.
+- **Certificado:** `certs/prod-ca-2021.crt` (Supabase Root 2021 CA), usado con
+  `sslmode=verify-full` y `sslrootcert` (ajustable con `BAY2_WATCHER_SSLROOTCERT`).
+- **Despliegue en Bay 2:** `auto_update.py` ejecuta `scripts/update.sh`, que detecta el cambio
+  de `requirements.txt` (`venv/.requirements.sha256`) e instala `psycopg[binary]>=3.2` solo.
+  El paso a mano en Bay 2 es añadir `BAY2_WATCHER_DB_URL` al `.env` y reiniciar
+  `com.antigravity.pickd-app` (o correr `./scripts/update.sh`; `FORCE_DEPS=1 ./scripts/update.sh`
+  si hiciera falta reinstalar dependencias).
+- **Vuelta atrás:** quitar o vaciar `BAY2_WATCHER_DB_URL` en el `.env` de Bay 2 y reiniciar.
+
 ## Actualizar: un push es el deploy (8 sep 2026)
 
 > **Desde el 11 oct 2026 a `main` sólo se llega por PR: nunca push directo.** El deploy ahora
@@ -272,6 +300,7 @@ en septiembre y se quitó el 10 dic 2026.)
 | `auto_scanner.py` | Hilo que maneja Mocha: barrido, peticiones de PickD y el trabajo de los huecos |
 | `as400_capture.py` | Teclas, lectura y clasificación de pantallas del AS400 |
 | `door.py` | La puerta con PickD: publica capturas, envía, AS400 check, latido |
+| `work_listener.py` | Hilo `LISTEN bay2_work` en horario NY que despierta a `door.py` |
 | `scanned_store.py` | Caché local de capturas (`.scanned_orders.json`) y cursor del barrido |
 | `session_keeper.py` | Vigila y reinicia la sesión del AS400 |
 | `operator_sentinel.py` | Mouse y parada de emergencia del operario (`scripts/operator_sentinel.js`) |
