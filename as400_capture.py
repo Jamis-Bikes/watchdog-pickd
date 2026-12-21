@@ -331,9 +331,8 @@ def _is_empty_order_search_screen(text: str) -> bool:
     return "ALPHASEARCH" in norm and _screen_order_number(text) is None
 
 
-# El escáner la usa para decidir si una búsqueda vacía o Invalid es de la sesión o de la orden.
+# El escáner la usa para decidir si una búsqueda vacía es de la sesión o de la orden.
 is_empty_order_search_screen = _is_empty_order_search_screen
-is_invalid_order_screen = _is_invalid_order
 
 
 def _is_order_header_screen(text: str, order_number) -> bool:
@@ -2024,15 +2023,15 @@ def capture_order(
         # Page 1: customer header. Typing the last digit surfaces it automatically.
         # F6 opens a fresh order search before each new order; it, the number and
         # the read that follows are one script when the driver allows it.
-        before_norm = _norm_screen(screen)
         if wait_for_settled:
             # Waiting for the header to REPLACE the search screen, not just for
             # 800 ms: reading too early here would hand the search screen to the
             # checks below, which would happily call it an order view and press F5.
+            search_norm = _norm_screen(screen)
             send_keys([("key", "f6"), ("wait", page_wait), ("text", str(order_number))])
             header, _ = _await_changed_page(
                 read_screen,
-                before_norm,
+                search_norm,
                 settled_reads=settled_reads,
                 poll=settle_poll,
                 deadline=refresh_deadline,
@@ -2046,18 +2045,6 @@ def capture_order(
                     ("text", str(order_number)),
                     ("wait", page_wait),
                 ]
-            )
-        # If the screen after F6 + number is identical to the one before typing,
-        # the session did not respond (e.g. frozen on 'Invalid Order Number, REENTER'
-        # or an empty search screen, case #882580 on 21 dic 2026). The only exception
-        # is when reuse_header=False started on this very order's valid header.
-        if _norm_screen(header) == before_norm and not (
-            _is_order_header_screen(screen, order_number) and not _is_invalid_order(screen)
-        ):
-            raise AS400SessionClosed(
-                f"Screen did not change after entering order {order_number}; "
-                "the AS400 session may have closed or frozen.",
-                screen=header,
             )
 
     pages = [header]
