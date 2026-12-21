@@ -203,7 +203,7 @@ def test_serve_request_invalid_and_known_fails_restarts_without_not_in_as400(cap
         r = _serve("882580", cap, restarts)
 
     assert r == {
-        "action": "unavailable",
+        "action": "incomplete",
         "number": "882580",
         "request": "retry",
     }
@@ -366,7 +366,7 @@ def test_sweep_second_not_found_respects_auto_restart_disabled(monkeypatch):
         raise AS400SessionClosed("frozen", screen=INVALID_ORDER_SCREEN)
 
     assert _step(cap, restarts) == {"action": "not_found", "number": "882580"}
-    assert _step(cap, restarts) == {"action": "unavailable", "number": "882580"}
+    assert _step(cap, restarts) == {"action": "incomplete", "number": "882580"}
     assert restarts == []
     assert scanned_store.parked() == {}
 
@@ -455,7 +455,7 @@ def test_sweep_post_restart_retry_order_not_found_confirms_with_known():
     assert r_ok == {"action": "not_found", "number": "882580"}
     assert len(restarts) == 1
 
-    # Ahora #882579 también falla en el reintento tras reinicio → unavailable sin 2do reinicio.
+    # Ahora #882579 también falla en el reintento tras reinicio → incomplete sin 2do reinicio.
     phase["step"] = "dead"
     phase["known_opens"] = False
     r_fail = auto_scanner.run_scan_step(
@@ -465,7 +465,7 @@ def test_sweep_post_restart_retry_order_not_found_confirms_with_known():
         preview_fn=_preview,
         restart_fn=fake_restart,
     )
-    assert r_fail == {"action": "unavailable", "number": "882580"}
+    assert r_fail == {"action": "incomplete", "number": "882580"}
     assert len(restarts) == 2
 
 
@@ -539,7 +539,7 @@ def test_serve_request_ignores_proven_alive_cache_and_always_probes_and_retypes(
         restart_fn=lambda d, dead_screen=None: restarts_frozen.append(dead_screen),
     )
     assert r_frozen["request"] == "retry"
-    assert r_frozen["action"] == "unavailable"
+    assert r_frozen["action"] == "incomplete"
     assert restarts_frozen == [INVALID_ORDER_SCREEN]
 
 
@@ -866,3 +866,43 @@ def test_failed_invalid_restart_still_enforces_20_min_cooldown(monkeypatch):
         restart_fn=failing_restart,
     ) == {"action": "incomplete", "number": "882580"}
     assert len(attempts) == 2
+
+
+def test_after_invalid_failure_treats_screen_read_error_as_blocked():
+    """Si releer la pantalla actual falla tras un Invalid, se bloquea el reinicio."""
+    _seed_known("882579")
+    restarts = []
+
+    class UnreadableDriver:
+        def new_window(self):
+            pass
+
+        def copy_screen(self):
+            raise RuntimeError("modal dialog blocked copy")
+
+    def cap(n, drv):
+        if n == "882580":
+            raise OrderNotFound("Invalid Order Number", screen=INVALID_ORDER_SCREEN)
+        raise AS400SessionClosed("still frozen", screen=INVALID_ORDER_SCREEN)
+
+    r_req = auto_scanner.serve_request(
+        {"id": 15, "order_number": "882580", "attempts": 0},
+        UnreadableDriver(),
+        capture_fn=cap,
+        preview_fn=_preview,
+        restart_fn=lambda d, dead_screen=None: restarts.append(dead_screen),
+    )
+    assert r_req["request"] == "retry"
+    assert r_req["action"] == "incomplete"
+    assert restarts == []
+
+    auto_scanner._remember_not_found("882580")
+    r_sweep = auto_scanner.run_scan_step(
+        UnreadableDriver(),
+        start=880112,
+        capture_fn=cap,
+        preview_fn=_preview,
+        restart_fn=lambda d, dead_screen=None: restarts.append(dead_screen),
+    )
+    assert r_sweep == {"action": "incomplete", "number": "882580"}
+    assert restarts == []

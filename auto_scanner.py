@@ -498,6 +498,67 @@ def _screen_blocks_restart(dead_screen: str | None, label=None) -> bool:
     return False
 
 
+def _read_current_screen(driver, err: Exception | None) -> tuple[str | None, bool]:
+    """Relee la pantalla actual del terminal antes de decidir un reinicio.
+
+    Devuelve `(pantalla, fallo_lectura)`. Si el driver expone `copy_screen` y
+    falla al leer, se devuelve `(None, True)` para tratarlo como bloqueado (no
+    reiniciar a ciegas). Los stubs mínimos sin `copy_screen` caen en
+    `err.screen`."""
+    reader = getattr(driver, "copy_screen", None)
+    if callable(reader):
+        try:
+            return reader(), False
+        except Exception as read_err:  # noqa: BLE001 — lectura fallida = bloqueado
+            log.warning(
+                "auto-scan: could not re-read AS400 screen after Invalid failure (%s) — blocked",
+                read_err,
+            )
+            return None, True
+    return getattr(err, "screen", None), False
+
+
+def _after_invalid_failure(
+    driver,
+    err: Exception,
+    number,
+    kind: str,
+    *,
+    restart_fn=None,
+    allow_restart: bool = True,
+) -> tuple[str, str | None]:
+    """Punto único de decisión para cualquier fallo posterior a un Invalid.
+
+    Relee la pantalla actual del terminal (si la lectura falla, bloquea), aplica
+    `blocks_restart`, espera de operario, backoff y tope por número (1 intento
+    cada 20 min, salga bien o mal). Nunca deja salir `unavailable`."""
+    _clear_session_alive()
+    screen, read_failed = _read_current_screen(driver, err)
+    parked = classify_screen(screen) if screen else None
+    if read_failed:
+        return ("blocked", None)
+    if not allow_restart:
+        return ("blocked", parked)
+    rem = _invalid_restart_remaining(number)
+    if rem > 0:
+        log.info(
+            "auto-scan: invalid restart cooldown active (%.0fs remaining) — "
+            "skipping Cmd+N for #%s (%s)",
+            rem,
+            number,
+            kind,
+        )
+        return ("blocked", parked)
+    outcome = _restart_dead_session(number, driver, screen, restart_fn, err)
+    if outcome in ("restarted", "failed"):
+        _record_invalid_restart(number)
+    if outcome == "restarted":
+        return ("restarted", None)
+    if outcome == "failed":
+        return ("failed", parked)
+    return ("blocked", parked)
+
+
 def _restart_dead_session(label, driver, dead_screen, restart_fn, reason) -> str:
     """Reinicia la sesión con Cmd+N si todos los frenos lo permiten.
 
@@ -615,7 +676,6 @@ def run_scan_step(
 
     session_err = None
     dead_screen = None
-    from_invalid_probe = False
     try:
         text = capture_fn(str(n), driver)
     except OrderVoidSkip:
@@ -645,18 +705,17 @@ def run_scan_step(
             _note_session_alive(known)
             log.info("auto-scan: #%s Invalid confirmado (#%s abre)", n, known)
             return {"action": "not_found", "number": str(n)}
-        _clear_session_alive()
         log.warning(
             "auto-scan: #%s dice Invalid pero #%s tampoco abre: sesión caída (%s)",
             n,
             known,
             probe_err,
         )
-        # Se decide el reinicio con la última pantalla vista durante la prueba,
-        # no con el Invalid original (p. ej. Sign On o pantalla de cliente).
-        session_err = probe_err or e
-        dead_screen = getattr(probe_err, "screen", None)
-        from_invalid_probe = True
+        outcome, _ = _after_invalid_failure(
+            driver, probe_err or e, n, "sweep", restart_fn=restart_fn
+        )
+        if outcome != "restarted":
+            return {"action": "incomplete", "number": str(n)}
     except AS400ManualLoginRequired:
         _clear_session_alive()
         return {"action": "unavailable", "number": str(n)}
@@ -681,24 +740,10 @@ def run_scan_step(
     else:
         return _finish_scan_capture(n, text, preview_fn)
 
-    if from_invalid_probe:
-        rem = _invalid_restart_remaining(n)
-        if rem > 0:
-            log.info(
-                "auto-scan: invalid restart cooldown active (%.0fs remaining) — "
-                "skipping Cmd+N for #%s",
-                rem,
-                n,
-            )
-            return {"action": "incomplete", "number": str(n)}
-        outcome = _restart_dead_session(n, driver, dead_screen, restart_fn, session_err)
-        if outcome in ("restarted", "failed"):
-            _record_invalid_restart(n)
-        if outcome in ("blocked", "failed"):
-            return {"action": "incomplete", "number": str(n)}
-        if outcome != "restarted":
-            return {"action": "unavailable", "number": str(n)}
-    elif _restart_dead_session(n, driver, dead_screen, restart_fn, session_err) != "restarted":
+    if (
+        session_err is not None
+        and _restart_dead_session(n, driver, dead_screen, restart_fn, session_err) != "restarted"
+    ):
         return {"action": "unavailable", "number": str(n)}
 
     try:
@@ -708,7 +753,7 @@ def run_scan_step(
         _clear_not_found()
         log.info("auto-scan: #%s routed to AS400 message screen (VOID) — skipped past it", n)
         return {"action": "empty_skipped", "number": str(n)}
-    except OrderNotFound:
+    except OrderNotFound as e2:
         if not _had_prior_not_found(n):
             _remember_not_found(n)
             return {"action": "not_found", "number": str(n)}
@@ -728,17 +773,16 @@ def run_scan_step(
             _note_session_alive(known)
             log.info("auto-scan: #%s Invalid confirmado (#%s abre)", n, known)
             return {"action": "not_found", "number": str(n)}
-        _clear_session_alive()
         log.warning(
             "auto-scan: #%s dice Invalid pero #%s tampoco abre: sesión caída (%s)",
             n,
             known,
             probe_err,
         )
-        probe_screen = getattr(probe_err, "screen", None)
-        if _invalid_restart_remaining(n) > 0 or _screen_blocks_restart(probe_screen, label=n):
-            return {"action": "incomplete", "number": str(n)}
-        return {"action": "unavailable", "number": str(n)}
+        _after_invalid_failure(
+            driver, probe_err or e2, n, "sweep", restart_fn=restart_fn, allow_restart=False
+        )
+        return {"action": "incomplete", "number": str(n)}
     except AS400SessionClosed as e2:
         _clear_session_alive()
         parked = _park_if_session_fine(n, e2, driver, capture_fn, start=start)
@@ -1089,38 +1133,20 @@ def serve_request(
                     return result("not_in_as400", "request_closed", f"#{known} opens")
                 except OrderVoidSkip:
                     return result("void", "request_closed")
-                except (AS400SessionClosed, AS400Disconnected, AS400ManualLoginRequired) as e2:
-                    _clear_session_alive()
-                    return result("retry", "unavailable", f"{type(e2).__name__}: {e2}"[:300])
                 except CaptureError as e2:
+                    _after_invalid_failure(driver, e2, number, "request", restart_fn=restart_fn)
                     return result("retry", "incomplete", f"{type(e2).__name__}: {e2}"[:300])
             else:
-                _clear_session_alive()
                 log.warning(
                     "auto-scan: #%s dice Invalid pero #%s tampoco abre: sesión caída (%s)",
                     number,
                     known,
                     probe_err,
                 )
-                # La prueba falló de verdad: decidimos el reinicio con la pantalla
-                # de la prueba (nunca el Invalid original) y respetamos el tope por
-                # número (1 cada 20 min).
-                probe_screen = getattr(probe_err, "screen", None)
-                rem = _invalid_restart_remaining(number)
-                if rem > 0:
-                    log.info(
-                        "auto-scan: invalid restart cooldown active (%.0fs remaining) — "
-                        "skipping Cmd+N for #%s",
-                        rem,
-                        number,
-                    )
-                    return result("retry", "incomplete", f"session: {e}"[:300])
-                outcome = _restart_dead_session(number, driver, probe_screen, restart_fn, probe_err)
-                if outcome in ("restarted", "failed"):
-                    _record_invalid_restart(number)
-                if outcome in ("blocked", "failed"):
-                    return result("retry", "incomplete", f"session: {e}"[:300])
-                return result("retry", "unavailable", f"session: {e}"[:300])
+                _after_invalid_failure(
+                    driver, probe_err or e, number, "request", restart_fn=restart_fn
+                )
+                return result("retry", "incomplete", f"session: {e}"[:300])
         except AS400SessionClosed as e:
             _clear_session_alive()
             dead_screen = getattr(e, "screen", None)
