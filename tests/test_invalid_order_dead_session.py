@@ -493,12 +493,12 @@ def test_sweep_caches_proven_alive_session_across_subsequent_steps():
     assert restarts == []
 
 
-def test_serve_request_reuses_proven_alive_cache_until_expired(monkeypatch):
+def test_serve_request_ignores_proven_alive_cache_and_always_probes_and_retypes():
+    """Hallazgo 1 (2da revisión de Codex): la caché es sólo del barrido; serve_request siempre prueba y reteclea."""
     _seed_known("882579")
+    auto_scanner._note_session_alive(882579)
     asked = []
     restarts = []
-    clock = {"now": 1000.0}
-    monkeypatch.setattr(auto_scanner.time, "monotonic", lambda: clock["now"])
 
     def cap(n, drv):
         asked.append(n)
@@ -506,22 +506,26 @@ def test_serve_request_reuses_proven_alive_cache_until_expired(monkeypatch):
             raise OrderNotFound("Invalid Order Number", screen=INVALID_ORDER_SCREEN)
         return f"ORDER {n}"
 
-    r1 = _serve("882580", cap, restarts, rid=1)
-    assert r1["request"] == "not_in_as400"
+    r = _serve("882580", cap, restarts, rid=1)
+    assert r["request"] == "not_in_as400"
     assert asked == ["882580", "882579", "882580"]
-
-    # Dentro de SESSION_PROVEN_ALIVE_SEC: no vuelve a probar #882579.
-    clock["now"] += auto_scanner.SESSION_PROVEN_ALIVE_SEC - 1
-    r2 = _serve("882580", cap, restarts, rid=2)
-    assert r2["request"] == "not_in_as400"
-    assert asked == ["882580", "882579", "882580", "882580"]
-
-    # Vencida la caché: vuelve a probar #882579 y reteclea #882580.
-    clock["now"] += 2
-    r3 = _serve("882580", cap, restarts, rid=3)
-    assert r3["request"] == "not_in_as400"
-    assert asked == ["882580", "882579", "882580", "882580", "882580", "882579", "882580"]
     assert restarts == []
+
+    # Escenario exacto de Codex: el barrido dejó la sesión marcada viva, luego se
+    # congela en Invalid y PickD pide la #882580 real -> NO responde not_in_as400.
+    auto_scanner._note_session_alive(882579)
+    drv_frozen = FakeCaptureDriver([INVALID_ORDER_SCREEN])
+    restarts_frozen = []
+    r_frozen = auto_scanner.serve_request(
+        {"id": 2, "order_number": "882580", "attempts": 0},
+        drv_frozen,
+        capture_fn=lambda n, d: capture_order(n, d, page_wait=0),
+        preview_fn=_preview,
+        restart_fn=lambda d, dead_screen=None: restarts_frozen.append(dead_screen),
+    )
+    assert r_frozen["request"] == "retry"
+    assert r_frozen["action"] == "unavailable"
+    assert restarts_frozen == [INVALID_ORDER_SCREEN]
 
 
 def test_serve_request_retypes_once_after_stale_invalid_and_captures_real_order(monkeypatch):
