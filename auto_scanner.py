@@ -692,11 +692,12 @@ def run_scan_step(
             )
             return {"action": "incomplete", "number": str(n)}
         outcome = _restart_dead_session(n, driver, dead_screen, restart_fn, session_err)
-        if outcome == "blocked":
+        if outcome in ("restarted", "failed"):
+            _record_invalid_restart(n)
+        if outcome in ("blocked", "failed"):
             return {"action": "incomplete", "number": str(n)}
         if outcome != "restarted":
             return {"action": "unavailable", "number": str(n)}
-        _record_invalid_restart(n)
     elif _restart_dead_session(n, driver, dead_screen, restart_fn, session_err) != "restarted":
         return {"action": "unavailable", "number": str(n)}
 
@@ -1115,9 +1116,9 @@ def serve_request(
                     )
                     return result("retry", "incomplete", f"session: {e}"[:300])
                 outcome = _restart_dead_session(number, driver, probe_screen, restart_fn, probe_err)
-                if outcome == "restarted":
+                if outcome in ("restarted", "failed"):
                     _record_invalid_restart(number)
-                if outcome == "blocked":
+                if outcome in ("blocked", "failed"):
                     return result("retry", "incomplete", f"session: {e}"[:300])
                 return result("retry", "unavailable", f"session: {e}"[:300])
         except AS400SessionClosed as e:
