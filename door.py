@@ -1007,30 +1007,43 @@ def _next_wait_delay(
     """Seconds the door loop should sleep before its next tick."""
     import work_listener
 
+    next_poll_retry = state.get("next_poll_work_retry_at")
     if not is_listening:
+        if next_poll_retry is not None:
+            return _until_open(min(poll_sec(now), max(0.0, next_poll_retry - now_mono)), now)
         return _until_open(poll_sec(now), now)
     if state.get("poll_work_missing"):
+        if next_poll_retry is not None:
+            return _until_open(max(0.0, next_poll_retry - now_mono), now)
         last_poll = state.get("last_poll_work")
         if last_poll is None:
             return 0.0
         return _until_open(max(0.0, poll_sec(now) - (now_mono - last_poll)), now)
 
-    if state.get("listen_drain_immediate") or work_listener.has_listen_confirmed():
+    if next_poll_retry is None and (
+        state.get("listen_drain_immediate") or work_listener.has_listen_confirmed()
+    ):
         return 0.0
 
     remaining = []
-    if state.get("work_poll_pending") or work_listener.has_pending_notify():
-        last_poll = state.get("last_poll_work")
-        if last_poll is None:
-            return 0.0
-        # Evaluate poll_sec(now) live so an off-hours interval never carries past 06:00 NY.
-        remaining.append(max(0.0, poll_sec(now) - (now_mono - last_poll)))
-
-    intervals = (
-        ("last_poll_work", listen_safety_sec()),
-        ("last_heartbeat", heartbeat_sec(now)),
-        ("last_reconcile", reconcile_sec(now)),
-    )
+    if next_poll_retry is not None:
+        remaining.append(max(0.0, next_poll_retry - now_mono))
+        intervals = (
+            ("last_heartbeat", heartbeat_sec(now)),
+            ("last_reconcile", reconcile_sec(now)),
+        )
+    else:
+        if state.get("work_poll_pending") or work_listener.has_pending_notify():
+            last_poll = state.get("last_poll_work")
+            if last_poll is None:
+                return 0.0
+            # Evaluate poll_sec(now) live so an off-hours interval never carries past 06:00 NY.
+            remaining.append(max(0.0, poll_sec(now) - (now_mono - last_poll)))
+        intervals = (
+            ("last_poll_work", listen_safety_sec()),
+            ("last_heartbeat", heartbeat_sec(now)),
+            ("last_reconcile", reconcile_sec(now)),
+        )
     for key, interval in intervals:
         last_at = state.get(key)
         if last_at is None:
@@ -1105,7 +1118,11 @@ def _run_loop_tick(
     if notified or safety_due:
         state["work_poll_pending"] = True
 
-    if not is_listening:
+    next_poll_retry = state.get("next_poll_work_retry_at")
+    rpc_backoff_active = next_poll_retry is not None and tick_mono < next_poll_retry
+    if rpc_backoff_active:
+        poll_due = False
+    elif not is_listening:
         poll_due = True
     elif state.get("poll_work_missing"):
         last_poll = state.get("last_poll_work")
@@ -1120,7 +1137,16 @@ def _run_loop_tick(
     if poll_due:
         # Leave work_poll_pending set if _poll_once raises so we retry after backoff.
         state["work_poll_pending"] = True
-        saturated = _poll_once(client, state, req_ok=req_ok, is_listening=is_listening)
+        try:
+            saturated = _poll_once(client, state, req_ok=req_ok, is_listening=is_listening)
+        except Exception:
+            fails = int(state.get("poll_work_failures") or 0) + 1
+            state["poll_work_failures"] = fails
+            backoff = min(300.0, poll_sec(now) * (2 ** min(fails, 5)))
+            state["next_poll_work_retry_at"] = tick_mono + backoff
+            raise
+        state["poll_work_failures"] = 0
+        state["next_poll_work_retry_at"] = None
         state["work_poll_pending"] = saturated
         state["listen_drain_immediate"] = False
         state["last_poll_work"] = tick_mono if now_mono is not None else time.monotonic()
@@ -1154,6 +1180,8 @@ def _loop() -> None:
         "next_recover_requests_at": None,
         "recover_failures": 0,
         "poll_work_missing": False,
+        "poll_work_failures": 0,
+        "next_poll_work_retry_at": None,
     }
     failures = 0
     log.info(
@@ -1182,9 +1210,10 @@ def _loop() -> None:
             )
         except Exception as e:  # noqa: BLE001 — the loop outlives any single failure
             failures += 1
+            eff_failures = max(failures, int(state.get("poll_work_failures") or 0))
             # Back off, and say it at ERROR only once it stops looking like a blip.
-            delay = min(300.0, poll_sec() * (2 ** min(failures, 5)))
-            (log.error if failures >= 3 else log.info)(
+            delay = min(300.0, poll_sec() * (2 ** min(eff_failures, 5)))
+            (log.error if eff_failures >= 3 else log.info)(
                 "door: tick failed (%s) — next try in %.0fs", e, delay
             )
             if not _stop.is_set():
