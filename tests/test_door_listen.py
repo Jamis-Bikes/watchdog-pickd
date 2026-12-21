@@ -123,6 +123,8 @@ def _base_state(**over) -> dict:
         "next_recover_requests_at": None,
         "recover_failures": 0,
         "poll_work_missing": False,
+        "poll_work_failures": 0,
+        "next_poll_work_retry_at": None,
     }
     s.update(over)
     return s
@@ -1151,3 +1153,70 @@ def test_expired_order_request_discarded_locally_before_typing(monkeypatch):
     )
     taken = auto_scanner._take_request(now=t_1004)
     assert taken is not None and taken["id"] == 2
+
+
+def test_notifies_do_not_bypass_rpc_500_backoff_while_internal_events_still_drain(monkeypatch):
+    monkeypatch.setattr(work_listener, "listening", lambda: True)
+    monkeypatch.setattr(door, "heartbeat", lambda c, v: None)
+    monkeypatch.setattr(door, "recover_stuck", lambda c: 0)
+    monkeypatch.setattr(door, "recover_stuck_requests", lambda c: 0)
+    monkeypatch.setattr(
+        door,
+        "reconcile",
+        lambda c: {"published": 0, "unchanged": 0, "skipped": 0, "failed": 0},
+    )
+
+    drained_at: list[float] = []
+    mono = {"t": 100.0}
+    monkeypatch.setattr(door.time, "monotonic", lambda: mono["t"])
+    monkeypatch.setattr(
+        door,
+        "drain_order_request_events",
+        lambda c: drained_at.append(mono["t"]) or 0,
+    )
+
+    class _Error500Client:
+        def __init__(self):
+            self.rpc_calls = 0
+
+        def rpc(self, name, params=None):
+            assert name == "bay2_poll_work"
+            self.rpc_calls += 1
+
+            class _Res:
+                def execute(self_inner):
+                    raise RuntimeError("HTTP 500 Internal Server Error")
+
+            return _Res()
+
+    client = _Error500Client()
+    monkeypatch.setattr(supabase_client, "get_client", lambda: client)
+
+    # First notify triggers the initial RPC at t=100 (fails with 500 -> backoff 20 s).
+    work_listener.notify_event.set()
+    waits: list[float] = []
+
+    class _ScriptedEvent(threading.Event):
+        def wait(self, timeout=None):
+            waits.append(timeout)
+            step = len(waits)
+            if step in (1, 2, 3, 4):
+                mono["t"] = 100.0 + step
+                work_listener.notify_event.set()
+                return True
+            if step == 5:
+                mono["t"] = 120.0
+                return True
+            door._stop.set()
+            return True
+
+    ev = _ScriptedEvent()
+    monkeypatch.setattr(door, "auto_scanner_events", lambda: ev)
+
+    door._loop()
+
+    # 5 notifies across t=100..104 -> only 1 RPC call before backoff expires at t=120.
+    # At t=120 it retries once (call #2) and escalates backoff to 40 s.
+    assert client.rpc_calls == 2
+    assert waits == [20.0, 19.0, 18.0, 17.0, 16.0, 40.0]
+    assert drained_at == [100.0, 101.0, 102.0, 103.0, 104.0, 120.0]
