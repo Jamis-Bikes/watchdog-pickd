@@ -322,14 +322,18 @@ def _is_empty_order_search_screen(text: str) -> bool:
     """True if the screen is the order search form with an empty order number field.
 
     Identified by the Alpha Search / Invoice fields of the search form combined
-    with no digits in the Order Number field.
+    with no digits in the Order Number field. An Invalid Order screen also clears
+    the field and keeps Alpha Search, so it is excluded explicitly.
     """
+    if _is_invalid_order(text):
+        return False
     norm = _alnum(text)
     return "ALPHASEARCH" in norm and _screen_order_number(text) is None
 
 
-# El escáner la usa para decidir si una búsqueda vacía es de la sesión o de la orden.
+# El escáner la usa para decidir si una búsqueda vacía o Invalid es de la sesión o de la orden.
 is_empty_order_search_screen = _is_empty_order_search_screen
+is_invalid_order_screen = _is_invalid_order
 
 
 def _is_order_header_screen(text: str, order_number) -> bool:
@@ -439,6 +443,10 @@ class OrderNotFound(CaptureError):
     """The order number isn't a real order (yet): AS400 rejects it ('Invalid Order
     Number, REENTER') or we're not on an order view. Distinct from a partial/stalled
     capture so the auto-scanner can wait longer before retrying the same number."""
+
+    def __init__(self, message: str = "", screen: str | None = None):
+        super().__init__(message)
+        self.screen = screen
 
 
 class AS400Disconnected(CaptureError):
@@ -2016,15 +2024,15 @@ def capture_order(
         # Page 1: customer header. Typing the last digit surfaces it automatically.
         # F6 opens a fresh order search before each new order; it, the number and
         # the read that follows are one script when the driver allows it.
+        before_norm = _norm_screen(screen)
         if wait_for_settled:
             # Waiting for the header to REPLACE the search screen, not just for
             # 800 ms: reading too early here would hand the search screen to the
             # checks below, which would happily call it an order view and press F5.
-            search_norm = _norm_screen(screen)
             send_keys([("key", "f6"), ("wait", page_wait), ("text", str(order_number))])
             header, _ = _await_changed_page(
                 read_screen,
-                search_norm,
+                before_norm,
                 settled_reads=settled_reads,
                 poll=settle_poll,
                 deadline=refresh_deadline,
@@ -2039,6 +2047,18 @@ def capture_order(
                     ("wait", page_wait),
                 ]
             )
+        # If the screen after F6 + number is identical to the one before typing,
+        # the session did not respond (e.g. frozen on 'Invalid Order Number, REENTER'
+        # or an empty search screen, case #882580 on 21 dic 2026). The only exception
+        # is when reuse_header=False started on this very order's valid header.
+        if _norm_screen(header) == before_norm and not (
+            _is_order_header_screen(screen, order_number) and not _is_invalid_order(screen)
+        ):
+            raise AS400SessionClosed(
+                f"Screen did not change after entering order {order_number}; "
+                "the AS400 session may have closed or frozen.",
+                screen=header,
+            )
 
     pages = [header]
     log.info("AS400 header captured: %d chars", len(header))
@@ -2049,7 +2069,8 @@ def capture_order(
     # and stop here (the auto-scanner retries this same number next cycle).
     if _is_invalid_order(header):
         raise OrderNotFound(
-            f"Order {order_number} doesn't exist yet (AS400: 'Invalid Order Number, REENTER')."
+            f"Order {order_number} doesn't exist yet (AS400: 'Invalid Order Number, REENTER').",
+            screen=header,
         )
 
     # PREVENTION (primary): a VOID order header. Pressing F5 on it routes to the
