@@ -57,6 +57,7 @@ from as400_capture import (
     capture_order,
     classify_screen,
     is_empty_order_search_screen,
+    is_invalid_order_screen,
     is_restart_backing_off,
     keep_restart_screen,
     operator_allows_restart,
@@ -394,6 +395,112 @@ def _meta_from_preview(preview: dict) -> dict:
     }
 
 
+# Último número que el barrido vio como not_found, atado al archivo de cursor
+# (así dos tmp_path distintos en tests no se mezclan y en Bay 2 es una sola ruta).
+_last_not_found: tuple[str, str] | None = None
+
+
+def _not_found_key(n) -> tuple[str, str]:
+    return (str(scanned_store._cursor_path()), str(n))
+
+
+def _had_prior_not_found(n) -> bool:
+    return _last_not_found == _not_found_key(n)
+
+
+def _remember_not_found(n) -> None:
+    global _last_not_found
+    _last_not_found = _not_found_key(n)
+
+
+def _clear_not_found() -> None:
+    global _last_not_found
+    _last_not_found = None
+
+
+def _reset_not_found_for_tests() -> None:
+    _clear_not_found()
+
+
+def _restart_dead_session(label, driver, dead_screen, restart_fn, reason) -> bool:
+    """Reinicia la sesión con Cmd+N si todos los frenos lo permiten.
+
+    Devuelve True si el reinicio tuvo éxito, False si se omitió o falló."""
+    can_restart = (
+        driver is not None
+        and hasattr(driver, "new_window")
+        and auto_restart_enabled()
+        and not is_restart_backing_off()
+        and not session_keeper.blocks_restart(dead_screen)
+        and operator_allows_restart()
+    )
+    if not can_restart:
+        if is_restart_backing_off():
+            log.info(
+                "auto-scan: restart backing off (%.0fs remaining) — skipping Cmd+N for #%s",
+                restart_cooldown_remaining(),
+                label,
+            )
+        return False
+
+    log.warning(
+        "auto-scan: AS400 session closed or unavailable for #%s (%s) — restarting session with new window (Cmd+N)",
+        label,
+        reason,
+    )
+    try:
+        restart_fn(driver, dead_screen=dead_screen)
+    except Exception as restart_err:
+        record_restart_failure()
+        keep_restart_screen(str(label), f"fail: {restart_err}", raw=dead_screen)
+        log.warning("auto-scan: session restart failed for #%s (%s)", label, restart_err)
+        return False
+
+    record_restart_success()
+    keep_restart_screen(str(label), "ok", raw=dead_screen)
+    return True
+
+
+def _finish_scan_capture(n: int, text: str, preview_fn) -> dict:
+    preview = preview_fn(text)
+    meta = _meta_from_preview(preview)
+    # VOID/empty order: a COMPLETE screen (END OF ORDER reached) with a real order
+    # number but ZERO items — e.g. an order voided in AS400 ('Account Number: VOID').
+    # It will never gain items, so retrying is useless: advance the cursor past it
+    # (caching nothing) and move on to the next number. Without this the scanner
+    # treated it as not_found and retried the SAME number forever.
+    # ...but ONLY when the header agrees that the order is empty. Pressing ENTER
+    # past the last items page redraws the SAME screen with no lines and the
+    # END OF ORDER row still showing (real order 880996, Rafael 2026-09-01) — a
+    # screen indistinguishable from a VOID one by "number + zero items + last
+    # page". The header's Sub-Total tells them apart: a VOID order has none, a
+    # real order still shows its total, so the parse mismatches. Skipping on that
+    # would advance the cursor past a REAL order, forever, in silence. The loop
+    # stops at the first END OF ORDER so it shouldn't land there — but a half-
+    # painted items page reads the same way, and that gets likelier the faster
+    # the capture reads (see docs/capture-speed-plan.md, F4).
+    if (
+        meta.get("order_number")
+        and not (meta.get("item_count") or 0)
+        and preview.get("is_last_page")
+        and not meta.get("total_mismatch")
+    ):
+        scanned_store.skip(n)
+        _clear_not_found()
+        log.info("auto-scan: #%s is VOID/empty (no items) — skipped past it", n)
+        return {"action": "empty_skipped", "number": str(n)}
+    # Never cache junk: a real capture must parse to an order with items. The
+    # 'Invalid Order Number, REENTER' screen (and any other non-order text) parses
+    # to no number / no items — caching it floods the UI with empty 'Order #—'
+    # cards. Treat it as not_found so the same number is retried later.
+    if not meta.get("order_number") or not (meta.get("item_count") or 0):
+        _remember_not_found(n)
+        return {"action": "not_found", "number": str(n)}
+    scanned_store.put(n, text, meta, source="auto_scan")
+    _clear_not_found()
+    return {"action": "captured", "number": str(n)}
+
+
 def run_scan_step(
     driver,
     *,
@@ -435,114 +542,93 @@ def run_scan_step(
         n = nxt
         skipped += 1
 
+    session_err = None
+    dead_screen = None
     try:
         text = capture_fn(str(n), driver)
     except OrderVoidSkip:
         # VOID order dead-ended on the message screen; capture pressed F6 to recover.
         # Advance past it (like an empty order) instead of retrying forever.
         scanned_store.skip(n)
+        _clear_not_found()
         log.info("auto-scan: #%s routed to AS400 message screen (VOID) — skipped past it", n)
         return {"action": "empty_skipped", "number": str(n)}
-    except OrderNotFound:
-        return {"action": "not_found", "number": str(n)}
+    except OrderNotFound as e:
+        if not _had_prior_not_found(n):
+            _remember_not_found(n)
+            return {"action": "not_found", "number": str(n)}
+        if _another_order_opens(n, e, driver, capture_fn, start=start) is not None:
+            return {"action": "not_found", "number": str(n)}
+        # Segundo not_found y la última orden conocida tampoco abre (o no hay):
+        # sesión caída; nunca aparcar ni adelantar cursor.
+        session_err = e
+        dead_screen = getattr(e, "screen", None)
     except AS400ManualLoginRequired:
         return {"action": "unavailable", "number": str(n)}
     except (AS400Disconnected, AS400SessionClosed) as e:
         dead_screen = getattr(e, "screen", None)
-        parked = _park_if_session_fine(n, e, driver, capture_fn)
-        if parked is not None:
-            return parked
-        can_restart = (
-            driver is not None
-            and hasattr(driver, "new_window")
-            and auto_restart_enabled()
-            and not is_restart_backing_off()
-            and not session_keeper.blocks_restart(dead_screen)
-            and operator_allows_restart()
-        )
-        if not can_restart:
-            if is_restart_backing_off():
-                log.info(
-                    "auto-scan: restart backing off (%.0fs remaining) — skipping Cmd+N for #%s",
-                    restart_cooldown_remaining(),
-                    n,
-                )
-            return {"action": "unavailable", "number": str(n)}
-
-        log.warning(
-            "auto-scan: AS400 session closed or unavailable for #%s (%s) — restarting session with new window (Cmd+N)",
-            n,
-            e,
-        )
-        try:
-            restart_fn(driver, dead_screen=dead_screen)
-        except Exception as restart_err:
-            record_restart_failure()
-            keep_restart_screen(str(n), f"fail: {restart_err}", raw=dead_screen)
-            log.warning("auto-scan: session restart failed for #%s (%s)", n, restart_err)
-            return {"action": "unavailable", "number": str(n)}
-
-        record_restart_success()
-        keep_restart_screen(str(n), "ok", raw=dead_screen)
-
-        try:
-            text = capture_fn(str(n), driver)
-        except OrderVoidSkip:
-            scanned_store.skip(n)
-            log.info("auto-scan: #%s routed to AS400 message screen (VOID) — skipped past it", n)
-            return {"action": "empty_skipped", "number": str(n)}
-        except OrderNotFound:
-            return {"action": "not_found", "number": str(n)}
-        except AS400SessionClosed as e2:
-            parked = _park_if_session_fine(n, e2, driver, capture_fn)
+        if isinstance(e, AS400SessionClosed) and is_invalid_order_screen(dead_screen or ""):
+            if _another_order_opens(n, e, driver, capture_fn, start=start) is not None:
+                _remember_not_found(n)
+                return {"action": "not_found", "number": str(n)}
+            # Pantalla congelada en Invalid y la conocida tampoco abre: sesión caída, sin aparcar.
+            session_err = e
+        else:
+            parked = _park_if_session_fine(n, e, driver, capture_fn, start=start)
             if parked is not None:
+                _clear_not_found()
                 return parked
-            return {"action": "unavailable", "number": str(n)}
-        except (AS400Disconnected, AS400ManualLoginRequired):
-            return {"action": "unavailable", "number": str(n)}
-        except CaptureError:
-            return {"action": "incomplete", "number": str(n)}
+            session_err = e
     except CaptureError:
         # Partial / stalled capture (no END OF ORDER) — retry the same number later.
         return {"action": "incomplete", "number": str(n)}
+    else:
+        return _finish_scan_capture(n, text, preview_fn)
 
-    preview = preview_fn(text)
-    meta = _meta_from_preview(preview)
-    # VOID/empty order: a COMPLETE screen (END OF ORDER reached) with a real order
-    # number but ZERO items — e.g. an order voided in AS400 ('Account Number: VOID').
-    # It will never gain items, so retrying is useless: advance the cursor past it
-    # (caching nothing) and move on to the next number. Without this the scanner
-    # treated it as not_found and retried the SAME number forever.
-    # ...but ONLY when the header agrees that the order is empty. Pressing ENTER
-    # past the last items page redraws the SAME screen with no lines and the
-    # END OF ORDER row still showing (real order 880996, Rafael 2026-09-01) — a
-    # screen indistinguishable from a VOID one by "number + zero items + last
-    # page". The header's Sub-Total tells them apart: a VOID order has none, a
-    # real order still shows its total, so the parse mismatches. Skipping on that
-    # would advance the cursor past a REAL order, forever, in silence. The loop
-    # stops at the first END OF ORDER so it shouldn't land there — but a half-
-    # painted items page reads the same way, and that gets likelier the faster
-    # the capture reads (see docs/capture-speed-plan.md, F4).
-    if (
-        meta.get("order_number")
-        and not (meta.get("item_count") or 0)
-        and preview.get("is_last_page")
-        and not meta.get("total_mismatch")
-    ):
+    if not _restart_dead_session(n, driver, dead_screen, restart_fn, session_err):
+        return {"action": "unavailable", "number": str(n)}
+
+    try:
+        text = capture_fn(str(n), driver)
+    except OrderVoidSkip:
         scanned_store.skip(n)
-        log.info("auto-scan: #%s is VOID/empty (no items) — skipped past it", n)
+        _clear_not_found()
+        log.info("auto-scan: #%s routed to AS400 message screen (VOID) — skipped past it", n)
         return {"action": "empty_skipped", "number": str(n)}
-    # Never cache junk: a real capture must parse to an order with items. The
-    # 'Invalid Order Number, REENTER' screen (and any other non-order text) parses
-    # to no number / no items — caching it floods the UI with empty 'Order #—'
-    # cards. Treat it as not_found so the same number is retried later.
-    if not meta.get("order_number") or not (meta.get("item_count") or 0):
-        return {"action": "not_found", "number": str(n)}
-    scanned_store.put(n, text, meta, source="auto_scan")
-    return {"action": "captured", "number": str(n)}
+    except OrderNotFound as e2:
+        if not _had_prior_not_found(n):
+            _remember_not_found(n)
+            return {"action": "not_found", "number": str(n)}
+        if _another_order_opens(n, e2, driver, capture_fn, start=start) is not None:
+            return {"action": "not_found", "number": str(n)}
+        return {"action": "unavailable", "number": str(n)}
+    except AS400SessionClosed as e2:
+        if is_invalid_order_screen(getattr(e2, "screen", None) or ""):
+            if _another_order_opens(n, e2, driver, capture_fn, start=start) is not None:
+                _remember_not_found(n)
+                return {"action": "not_found", "number": str(n)}
+            return {"action": "unavailable", "number": str(n)}
+        parked = _park_if_session_fine(n, e2, driver, capture_fn, start=start)
+        if parked is not None:
+            _clear_not_found()
+            return parked
+        return {"action": "unavailable", "number": str(n)}
+    except (AS400Disconnected, AS400ManualLoginRequired):
+        return {"action": "unavailable", "number": str(n)}
+    except CaptureError:
+        return {"action": "incomplete", "number": str(n)}
+
+    return _finish_scan_capture(n, text, preview_fn)
 
 
-def _park_if_session_fine(n: int, err: Exception, driver, capture_fn) -> dict | None:
+def _park_if_session_fine(
+    n: int,
+    err: Exception,
+    driver,
+    capture_fn,
+    *,
+    start: int = scanned_store.SCAN_START,
+) -> dict | None:
     """¿Es la sesión o es esta orden? (28 oct 2026, #882082)
 
     La búsqueda que vuelve vacía tras teclear un número es lo que se ve con una
@@ -553,9 +639,14 @@ def _park_if_session_fine(n: int, err: Exception, driver, capture_fn) -> dict | 
     bien y el problema es este número, que se aparta (sin reinicio) para que el
     cursor siga. Si tampoco abre, es la sesión, y sigue el camino de siempre.
 
-    Devuelve el resultado del paso cuando la aparta, o None.
+    Nunca aparta una pantalla 'Invalid Order Number'. Devuelve el resultado del
+    paso cuando la aparta, o None.
     """
-    known = _another_order_opens(n, err, driver, capture_fn)
+    if not isinstance(err, AS400SessionClosed):
+        return None
+    if not is_empty_order_search_screen(getattr(err, "screen", None) or ""):
+        return None
+    known = _another_order_opens(n, err, driver, capture_fn, start=start)
     if known is None:
         return None
     entry = scanned_store.park(n)
@@ -570,26 +661,56 @@ def _park_if_session_fine(n: int, err: Exception, driver, capture_fn) -> dict | 
     return {"action": "parked", "number": str(n)}
 
 
-def _another_order_opens(n, err: Exception, driver, capture_fn) -> int | None:
-    """La prueba de b108f36, sola: búsqueda vacía tras teclear `n`, ¿abre la
-    última orden que sí capturamos? Devuelve ese número si abre (la sesión está
-    bien: el problema es `n`), o None si no se puede saber o tampoco abre.
+def _another_order_opens(
+    n,
+    err: Exception,
+    driver,
+    capture_fn,
+    *,
+    start: int = scanned_store.SCAN_START,
+) -> int | None:
+    """La prueba de b108f36, generalizada: tras una búsqueda vacía o un
+    'Invalid Order Number' al teclear `n`, ¿abre la última orden que sí
+    capturamos? Devuelve ese número si abre (la sesión está bien), o None si
+    no se puede saber o tampoco abre.
 
     No aparta nada ni mueve el cursor: eso lo decide quien pregunta. El barrido
-    aparta (`_park_if_session_fine`); una petición de PickD no, porque apartar
-    adelanta el cursor más allá del número (`serve_request`)."""
-    if not isinstance(err, AS400SessionClosed):
-        return None
-    if not is_empty_order_search_screen(getattr(err, "screen", None) or ""):
-        return None
-    known = scanned_store.latest_number()
+    aparta sólo búsquedas vacías (`_park_if_session_fine`); una petición de
+    PickD nunca aparta, porque apartar adelanta el cursor más allá del número
+    (`serve_request`)."""
+    screen = getattr(err, "screen", None) or ""
+    is_invalid = isinstance(err, OrderNotFound) or (
+        isinstance(err, AS400SessionClosed) and is_invalid_order_screen(screen)
+    )
+    if not is_invalid:
+        if not isinstance(err, AS400SessionClosed):
+            return None
+        if not is_empty_order_search_screen(screen):
+            return None
+    known = scanned_store.latest_number(start)
     if str(known) == str(n) or scanned_store.get(known) is None:
+        if is_invalid:
+            log.warning(
+                "auto-scan: #%s dice Invalid pero no hay otra orden conocida para confirmar: "
+                "sesión caída",
+                n,
+            )
         return None  # nada capturado con qué comparar: no se puede saber
     try:
         capture_fn(str(known), driver)
     except Exception as probe_err:  # noqa: BLE001 — cualquier fallo = no está probado
-        log.info("auto-scan: #%s did not open and neither did #%s (%s)", n, known, probe_err)
+        if is_invalid:
+            log.warning(
+                "auto-scan: #%s dice Invalid pero #%s tampoco abre: sesión caída (%s)",
+                n,
+                known,
+                probe_err,
+            )
+        else:
+            log.info("auto-scan: #%s did not open and neither did #%s (%s)", n, known, probe_err)
         return None
+    if is_invalid:
+        log.info("auto-scan: #%s Invalid confirmado (#%s abre)", n, known)
     return known
 
 
@@ -743,7 +864,14 @@ def requests_held() -> set:
         return held
 
 
-def serve_request(req: dict, driver, *, capture_fn=capture_order, preview_fn=None) -> dict:
+def serve_request(
+    req: dict,
+    driver,
+    *,
+    capture_fn=capture_order,
+    preview_fn=None,
+    restart_fn=None,
+) -> dict:
     """Teclea una orden pedida desde PickD. NUNCA mueve el cursor del barrido.
 
     Nada de `scanned_store.park`, `skip` ni `put(source="auto_scan")`: los tres
@@ -754,11 +882,13 @@ def serve_request(req: dict, driver, *, capture_fn=capture_order, preview_fn=Non
     Lo que pasó viaja a la puerta en dos eventos — `started` antes de teclear y
     `result` después — y la puerta lo escribe en `as400_order_requests`. Devuelve
     el resultado del paso para el bucle: `captured`, `request_closed` (no existe,
-    VOID, no abre), `incomplete` o `unavailable` (sigue el camino de reinicio de
-    siempre).
+    VOID, no abre), `incomplete` o `unavailable` (tras intentar reiniciar la
+    sesión caída si los frenos lo permiten).
     """
     if preview_fn is None:
         from pipeline import preview_order as preview_fn
+    if restart_fn is None:
+        from as400_capture import restart_as400_session as restart_fn
 
     number = str(req["order_number"])
     rid = req["id"]
@@ -792,14 +922,25 @@ def serve_request(req: dict, driver, *, capture_fn=capture_order, preview_fn=Non
             text = capture_fn(number, driver)
         except OrderVoidSkip:
             return result("void", "request_closed")
-        except OrderNotFound:
-            return result("not_in_as400", "request_closed")
-        except AS400SessionClosed as e:
+        except OrderNotFound as e:
             known = _another_order_opens(number, e, driver, capture_fn)
             if known is not None:
+                return result("not_in_as400", "request_closed", f"#{known} opens")
+            # No se cree el Invalid sin prueba de sesión viva: se reinicia aquí
+            # porque bootstrap_session ve Order Inquiry como lista y no reinicia.
+            _restart_dead_session(number, driver, getattr(e, "screen", None), restart_fn, e)
+            return result("retry", "unavailable", f"session: {e}"[:300])
+        except AS400SessionClosed as e:
+            dead_screen = getattr(e, "screen", None)
+            known = _another_order_opens(number, e, driver, capture_fn)
+            if known is not None:
+                if is_invalid_order_screen(dead_screen or ""):
+                    return result("not_in_as400", "request_closed", f"#{known} opens")
                 return result("wont_open", "request_closed", f"#{known} opens")
-            # Ni ésta ni la última: es la sesión. Vuelve a la cola y el bucle
-            # sigue el camino de reinicio de siempre.
+            # Ni ésta ni la última: es la sesión. Reiniciamos aquí directamente
+            # (bootstrap_session no reinicia una pantalla congelada de Order Inquiry)
+            # y la petición vuelve a la cola.
+            _restart_dead_session(number, driver, dead_screen, restart_fn, e)
             return result("retry", "unavailable", f"session: {e}"[:300])
         except (AS400Disconnected, AS400ManualLoginRequired) as e:
             return result("retry", "unavailable", f"{type(e).__name__}: {e}"[:300])
