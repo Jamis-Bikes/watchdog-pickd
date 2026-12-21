@@ -1649,7 +1649,8 @@ def bootstrap_session(
         if state == STATE_DISCONNECTED:
             raise AS400Disconnected(
                 "The AS400 isn't connected (the emulator can't reach the host). "
-                "Connect and log in manually in Mocha, then try again."
+                "Connect and log in manually in Mocha, then try again.",
+                screen=screen,
             )
         if state in _READY_STATES:
             return state
