@@ -469,9 +469,15 @@ def test_sweep_post_restart_retry_order_not_found_confirms_with_known():
     assert len(restarts) == 2
 
 
-def test_sweep_caches_proven_alive_session_across_subsequent_steps():
-    """Hallazgo 4 de Codex: tras confirmar una vez con #882579, no la recaptura en cada vuelta."""
+def test_sweep_caches_proven_alive_session_across_subsequent_steps(monkeypatch):
+    """Hallazgo 4 (1ra) y 3 (2da revisión de Codex): a ritmo normal de 1201 s,
+    una sesión sana prueba #882579 como mucho una vez por hora."""
     _seed_known("882579")
+    assert auto_scanner.SESSION_PROVEN_ALIVE_SEC == max(
+        auto_scanner.NOT_FOUND_WAIT_SEC * 3, 3600.0
+    )
+    clock = {"now": 0.0}
+    monkeypatch.setattr(auto_scanner.time, "monotonic", lambda: clock["now"])
     asked = []
     restarts = []
 
@@ -481,15 +487,26 @@ def test_sweep_caches_proven_alive_session_across_subsequent_steps():
             raise OrderNotFound("Invalid Order Number", screen=INVALID_ORDER_SCREEN)
         return f"ORDER {n}"
 
+    # t=0: 1er not_found, no prueba.
     assert _step(cap, restarts) == {"action": "not_found", "number": "882580"}
     assert asked == ["882580"]
 
+    # t=1201: 2do not_found, prueba #882579 y marca sesión viva por 3600 s.
+    clock["now"] += 1201.0
     assert _step(cap, restarts) == {"action": "not_found", "number": "882580"}
     assert asked == ["882580", "882580", "882579"]
 
+    # t=2402 y t=3603: dentro de 3600 s desde t=1201 -> no reproba #882579.
+    clock["now"] += 1201.0
     assert _step(cap, restarts) == {"action": "not_found", "number": "882580"}
+    clock["now"] += 1201.0
     assert _step(cap, restarts) == {"action": "not_found", "number": "882580"}
     assert asked == ["882580", "882580", "882579", "882580", "882580"]
+
+    # t=4804 (3603 s después de la prueba en t=1201): vencida -> vuelve a probar.
+    clock["now"] += 1201.0
+    assert _step(cap, restarts) == {"action": "not_found", "number": "882580"}
+    assert asked == ["882580", "882580", "882579", "882580", "882580", "882580", "882579"]
     assert restarts == []
 
 

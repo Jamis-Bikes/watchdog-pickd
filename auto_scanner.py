@@ -395,9 +395,10 @@ def _meta_from_preview(preview: dict) -> dict:
 
 
 # Cuánto dura la marca «sesión comprobada viva» tras abrir la última orden
-# conocida: evita recapturar la conocida en cada vuelta de not_found o petición.
+# conocida (sólo barrido): con la espera normal de 20 min, evita reprobar en
+# cada vuelta y como mucho prueba la conocida una vez por hora.
 SESSION_PROVEN_ALIVE_SEC = float(
-    os.getenv("SCAN_SESSION_PROVEN_ALIVE_SEC", str(NOT_FOUND_WAIT_SEC))
+    os.getenv("SCAN_SESSION_PROVEN_ALIVE_SEC", str(max(NOT_FOUND_WAIT_SEC * 3, 3600.0)))
 )
 
 # Tope de reinicios disparados por un Invalid sin confirmar: como mucho uno por
