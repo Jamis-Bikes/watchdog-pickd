@@ -234,9 +234,9 @@ def test_serve_request_invalid_without_known_order_does_not_say_not_in_as400(cap
         r = _serve("882580", cap, restarts)
 
     assert r["request"] == "retry"
-    assert r["action"] == "unavailable"
-    assert restarts == [INVALID_ORDER_SCREEN]
-    assert "no hay otra orden conocida para confirmar: sesión caída" in caplog.text
+    assert r["action"] == "incomplete"
+    assert restarts == []
+    assert "no hay otra orden conocida para confirmar — vuelve a la cola sin reinicio" in caplog.text
 
 
 def test_serve_request_invalid_same_as_latest_known_does_not_reprobe_itself():
@@ -252,8 +252,22 @@ def test_serve_request_invalid_same_as_latest_known_does_not_reprobe_itself():
 
     assert asked == ["882580"]
     assert r["request"] == "retry"
-    assert r["action"] == "unavailable"
-    assert restarts == [INVALID_ORDER_SCREEN]
+    assert r["action"] == "incomplete"
+    assert restarts == []
+
+
+def test_sweep_without_known_order_never_restarts_on_repeated_invalid():
+    """Hallazgo 1 de Codex (caché vacía): sin conocida no se reinicia nunca."""
+    restarts = []
+
+    def cap(n, drv):
+        raise OrderNotFound("Invalid Order Number", screen=INVALID_ORDER_SCREEN)
+
+    for _ in range(4):
+        r = _step(cap, restarts)
+        assert r == {"action": "not_found", "number": "880112"}
+    assert restarts == []
+    assert scanned_store.parked() == {}
 
 
 # ── run_scan_step: primer not_found sin prueba, segundo con prueba ───────────

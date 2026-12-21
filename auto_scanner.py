@@ -593,10 +593,26 @@ def run_scan_step(
         if alive is not None:
             log.info("auto-scan: #%s Invalid aceptado (sesión probada viva con #%s)", n, alive)
             return {"action": "not_found", "number": str(n)}
-        if _another_order_opens(n, e, driver, capture_fn, start=start) is not None:
+        status, known, probe_err = _probe_known_order(n, driver, capture_fn, start=start)
+        if status == "no_known":
+            log.info(
+                "auto-scan: #%s dice Invalid pero no hay otra orden conocida para confirmar — "
+                "not_found sin reinicio",
+                n,
+            )
             return {"action": "not_found", "number": str(n)}
-        # Segundo not_found y la última orden conocida tampoco abre (o no hay):
-        # sesión caída; nunca aparcar ni adelantar cursor.
+        if status == "alive":
+            _note_session_alive(known)
+            log.info("auto-scan: #%s Invalid confirmado (#%s abre)", n, known)
+            return {"action": "not_found", "number": str(n)}
+        _clear_session_alive()
+        log.warning(
+            "auto-scan: #%s dice Invalid pero #%s tampoco abre: sesión caída (%s)",
+            n,
+            known,
+            probe_err,
+        )
+        # Segundo not_found y la última orden conocida tampoco abre: sesión caída, sin aparcar.
         session_err = e
         dead_screen = getattr(e, "screen", None)
     except AS400ManualLoginRequired:
@@ -634,8 +650,25 @@ def run_scan_step(
         if alive is not None:
             log.info("auto-scan: #%s Invalid aceptado (sesión probada viva con #%s)", n, alive)
             return {"action": "not_found", "number": str(n)}
-        if _another_order_opens(n, e2, driver, capture_fn, start=start) is not None:
+        status, known, probe_err = _probe_known_order(n, driver, capture_fn, start=start)
+        if status == "no_known":
+            log.info(
+                "auto-scan: #%s dice Invalid pero no hay otra orden conocida para confirmar — "
+                "not_found sin reinicio",
+                n,
+            )
             return {"action": "not_found", "number": str(n)}
+        if status == "alive":
+            _note_session_alive(known)
+            log.info("auto-scan: #%s Invalid confirmado (#%s abre)", n, known)
+            return {"action": "not_found", "number": str(n)}
+        _clear_session_alive()
+        log.warning(
+            "auto-scan: #%s dice Invalid pero #%s tampoco abre: sesión caída (%s)",
+            n,
+            known,
+            probe_err,
+        )
         return {"action": "unavailable", "number": str(n)}
     except AS400SessionClosed as e2:
         _clear_session_alive()
@@ -693,6 +726,26 @@ def _park_if_session_fine(
     return {"action": "parked", "number": str(n)}
 
 
+def _probe_known_order(
+    n,
+    driver,
+    capture_fn,
+    *,
+    start: int = scanned_store.SCAN_START,
+) -> tuple[str, int | None, Exception | None]:
+    """Prueba la última orden capturada distinta de `n`.
+
+    Devuelve `(estado, known, error)` con `estado ∈ {"no_known", "alive", "failed"}`."""
+    known = scanned_store.latest_number(start)
+    if str(known) == str(n) or scanned_store.get(known) is None:
+        return ("no_known", None, None)
+    try:
+        capture_fn(str(known), driver)
+    except Exception as probe_err:  # noqa: BLE001 — cualquier fallo = no está probado
+        return ("failed", known, probe_err)
+    return ("alive", known, None)
+
+
 def _another_order_opens(
     n,
     err: Exception,
@@ -701,48 +754,27 @@ def _another_order_opens(
     *,
     start: int = scanned_store.SCAN_START,
 ) -> int | None:
-    """La prueba de b108f36, generalizada: tras una búsqueda vacía o un
-    'Invalid Order Number' al teclear `n`, ¿abre la última orden que sí
-    capturamos? Devuelve ese número si abre (la sesión está bien), o None si
-    no se puede saber o tampoco abre.
+    """La prueba de b108f36: tras una búsqueda vacía al teclear `n`, ¿abre la
+    última orden que sí capturamos? Devuelve ese número si abre (la sesión está
+    bien), o None si no se puede saber o tampoco abre.
 
     No aparta nada ni mueve el cursor: eso lo decide quien pregunta. El barrido
     aparta sólo búsquedas vacías (`_park_if_session_fine`); una petición de
     PickD nunca aparta, porque apartar adelanta el cursor más allá del número
     (`serve_request`)."""
     screen = getattr(err, "screen", None) or ""
-    is_invalid = isinstance(err, OrderNotFound)
-    if not is_invalid:
-        if not isinstance(err, AS400SessionClosed):
-            return None
-        if not is_empty_order_search_screen(screen):
-            return None
-    known = scanned_store.latest_number(start)
-    if str(known) == str(n) or scanned_store.get(known) is None:
-        if is_invalid:
-            log.warning(
-                "auto-scan: #%s dice Invalid pero no hay otra orden conocida para confirmar: "
-                "sesión caída",
-                n,
-            )
-        return None  # nada capturado con qué comparar: no se puede saber
-    try:
-        capture_fn(str(known), driver)
-    except Exception as probe_err:  # noqa: BLE001 — cualquier fallo = no está probado
+    if not isinstance(err, AS400SessionClosed):
+        return None
+    if not is_empty_order_search_screen(screen):
+        return None
+    status, known, probe_err = _probe_known_order(n, driver, capture_fn, start=start)
+    if status == "no_known":
+        return None
+    if status == "failed":
         _clear_session_alive()
-        if is_invalid:
-            log.warning(
-                "auto-scan: #%s dice Invalid pero #%s tampoco abre: sesión caída (%s)",
-                n,
-                known,
-                probe_err,
-            )
-        else:
-            log.info("auto-scan: #%s did not open and neither did #%s (%s)", n, known, probe_err)
+        log.info("auto-scan: #%s did not open and neither did #%s (%s)", n, known, probe_err)
         return None
     _note_session_alive(known)
-    if is_invalid:
-        log.info("auto-scan: #%s Invalid confirmado (#%s abre)", n, known)
     return known
 
 
@@ -963,12 +995,28 @@ def serve_request(
                     alive,
                 )
                 return result("not_in_as400", "request_closed", f"#{alive} opens")
-            known = _another_order_opens(number, e, driver, capture_fn)
-            if known is not None:
+            status, known, probe_err = _probe_known_order(number, driver, capture_fn)
+            if status == "no_known":
+                log.warning(
+                    "auto-scan: #%s dice Invalid pero no hay otra orden conocida para confirmar "
+                    "— vuelve a la cola sin reinicio",
+                    number,
+                )
+                return result("retry", "incomplete", "no known order to confirm Invalid")
+            if status == "alive":
+                _note_session_alive(known)
+                log.info("auto-scan: #%s Invalid confirmado (#%s abre)", number, known)
                 return result("not_in_as400", "request_closed", f"#{known} opens")
-            # No se cree el Invalid sin prueba de sesión viva: se reinicia aquí
-            # porque bootstrap_session ve Order Inquiry como lista y no reinicia.
-            _restart_dead_session(number, driver, getattr(e, "screen", None), restart_fn, e)
+            _clear_session_alive()
+            log.warning(
+                "auto-scan: #%s dice Invalid pero #%s tampoco abre: sesión caída (%s)",
+                number,
+                known,
+                probe_err,
+            )
+            # La prueba falló de verdad: reiniciamos aquí porque bootstrap_session
+            # ve Order Inquiry como lista y no reinicia.
+            _restart_dead_session(number, driver, getattr(e, "screen", None), restart_fn, probe_err)
             return result("retry", "unavailable", f"session: {e}"[:300])
         except AS400SessionClosed as e:
             _clear_session_alive()
