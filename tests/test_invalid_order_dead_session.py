@@ -113,6 +113,7 @@ def _state(tmp_path, monkeypatch):
     as400_capture._reset_restart_backoff_for_tests()
     operator_sentinel._reset_for_tests()
     auto_scanner._reset_not_found_for_tests()
+    auto_scanner._as400_health.update({"at": 0.0, "ok": None, "parked": None})
     session_keeper.back()
     session_keeper.known()
     auto_scanner._req_queue.clear()
@@ -206,6 +207,7 @@ def test_serve_request_invalid_and_known_fails_restarts_without_not_in_as400(cap
         "action": "incomplete",
         "number": "882580",
         "request": "retry",
+        "as400_ok": True,
     }
     assert asked == ["882580", "882579"]
     assert restarts == [INVALID_ORDER_SCREEN]
@@ -366,7 +368,12 @@ def test_sweep_second_not_found_respects_auto_restart_disabled(monkeypatch):
         raise AS400SessionClosed("frozen", screen=INVALID_ORDER_SCREEN)
 
     assert _step(cap, restarts) == {"action": "not_found", "number": "882580"}
-    assert _step(cap, restarts) == {"action": "incomplete", "number": "882580"}
+    assert _step(cap, restarts) == {
+        "action": "incomplete",
+        "number": "882580",
+        "as400_ok": False,
+        "as400_parked": "order_inquiry",
+    }
     assert restarts == []
     assert scanned_store.parked() == {}
 
@@ -465,7 +472,12 @@ def test_sweep_post_restart_retry_order_not_found_confirms_with_known():
         preview_fn=_preview,
         restart_fn=fake_restart,
     )
-    assert r_fail == {"action": "incomplete", "number": "882580"}
+    assert r_fail == {
+        "action": "incomplete",
+        "number": "882580",
+        "as400_ok": False,
+        "as400_parked": "order_inquiry",
+    }
     assert len(restarts) == 2
 
 
@@ -641,7 +653,12 @@ def test_sweep_and_request_respect_blocks_restart_from_probe_sign_on(monkeypatch
         preview_fn=_preview,
         restart_fn=lambda d, dead_screen=None: restarts.append(dead_screen),
     )
-    assert r2 == {"action": "incomplete", "number": "882580"}
+    assert r2 == {
+        "action": "incomplete",
+        "number": "882580",
+        "as400_ok": False,
+        "as400_parked": "login",
+    }
     assert restarts == []
 
     # Igual en serve_request.
@@ -776,18 +793,38 @@ def test_sweep_caps_invalid_restarts_to_one_per_number_per_20_min(monkeypatch):
         restarts.append(dead_screen)
 
     assert _step(cap, restarts) == {"action": "not_found", "number": "882580"}
-    assert _step(cap, restarts) == {"action": "incomplete", "number": "882580"}
+    assert _step(cap, restarts) == {
+        "action": "incomplete",
+        "number": "882580",
+        "as400_ok": False,
+        "as400_parked": "order_inquiry",
+    }
     assert len(restarts) == 1
 
     # Siguientes vueltas dentro de 20 min: no vuelve a reiniciar aunque el reinicio tuvo éxito.
     clock["now"] += 600.0
-    assert _step(cap, restarts) == {"action": "incomplete", "number": "882580"}
-    assert _step(cap, restarts) == {"action": "incomplete", "number": "882580"}
+    assert _step(cap, restarts) == {
+        "action": "incomplete",
+        "number": "882580",
+        "as400_ok": False,
+        "as400_parked": "order_inquiry",
+    }
+    assert _step(cap, restarts) == {
+        "action": "incomplete",
+        "number": "882580",
+        "as400_ok": False,
+        "as400_parked": "order_inquiry",
+    }
     assert len(restarts) == 1
 
     # Pasados los 20 min, se permite un nuevo reinicio.
     clock["now"] += 601.0
-    assert _step(cap, restarts) == {"action": "incomplete", "number": "882580"}
+    assert _step(cap, restarts) == {
+        "action": "incomplete",
+        "number": "882580",
+        "as400_ok": False,
+        "as400_parked": "order_inquiry",
+    }
     assert len(restarts) == 2
 
 
@@ -827,7 +864,12 @@ def test_failed_invalid_restart_still_enforces_20_min_cooldown(monkeypatch):
         capture_fn=cap,
         preview_fn=_preview,
         restart_fn=failing_restart,
-    ) == {"action": "incomplete", "number": "882580"}
+    ) == {
+        "action": "incomplete",
+        "number": "882580",
+        "as400_ok": False,
+        "as400_parked": "order_inquiry",
+    }
     assert len(attempts) == 1
     assert as400_capture.is_restart_backing_off() is True
 
@@ -841,7 +883,12 @@ def test_failed_invalid_restart_still_enforces_20_min_cooldown(monkeypatch):
         capture_fn=cap,
         preview_fn=_preview,
         restart_fn=failing_restart,
-    ) == {"action": "incomplete", "number": "882580"}
+    ) == {
+        "action": "incomplete",
+        "number": "882580",
+        "as400_ok": False,
+        "as400_parked": "order_inquiry",
+    }
     assert len(attempts) == 1
 
     r_req = auto_scanner.serve_request(
@@ -853,6 +900,7 @@ def test_failed_invalid_restart_still_enforces_20_min_cooldown(monkeypatch):
     )
     assert r_req["request"] == "retry"
     assert r_req["action"] == "incomplete"
+    assert r_req["as400_ok"] is False
     assert len(attempts) == 1
 
     # Pasados los 20 min desde t=5000, se permite el segundo intento.
@@ -864,7 +912,12 @@ def test_failed_invalid_restart_still_enforces_20_min_cooldown(monkeypatch):
         capture_fn=cap,
         preview_fn=_preview,
         restart_fn=failing_restart,
-    ) == {"action": "incomplete", "number": "882580"}
+    ) == {
+        "action": "incomplete",
+        "number": "882580",
+        "as400_ok": False,
+        "as400_parked": "order_inquiry",
+    }
     assert len(attempts) == 2
 
 
@@ -904,5 +957,48 @@ def test_after_invalid_failure_treats_screen_read_error_as_blocked():
         preview_fn=_preview,
         restart_fn=lambda d, dead_screen=None: restarts.append(dead_screen),
     )
-    assert r_sweep == {"action": "incomplete", "number": "882580"}
+    assert r_sweep == {
+        "action": "incomplete",
+        "number": "882580",
+        "as400_ok": False,
+        "as400_parked": None,
+    }
     assert restarts == []
+
+
+def test_invalid_probe_failure_marks_as400_unhealthy_without_recovering(monkeypatch):
+    """Hallazgo 5 (3ra revisión de Codex): incomplete tras fallo de prueba reporta
+    as400_health() = err con la pantalla real, sin marcar ok."""
+    _seed_known("882579")
+    monkeypatch.setenv("AS400_SESSION_KEEPER", "1")
+    monkeypatch.setenv("AS400_RETAKE_WAIT_SEC", "180")
+    monkeypatch.setattr(auto_scanner, "SCAN_INITIAL_DELAY_SEC", 0.0)
+    monkeypatch.setattr(auto_scanner, "as400_capture_mark_automated", lambda: None)
+    monkeypatch.setattr(auto_scanner, "operator_idle_seconds", lambda: 120.0)
+    monkeypatch.setattr(auto_scanner, "_paced", lambda action, wait, gap_spent=0.0: wait)
+    waits = []
+
+    def stop_on_second_wait(seconds, *, wake_on_request=True):
+        waits.append((seconds, wake_on_request))
+        if len(waits) >= 2:
+            auto_scanner._stop.set()
+
+    monkeypatch.setattr(auto_scanner, "_interruptible_wait", stop_on_second_wait)
+    monkeypatch.setattr(
+        auto_scanner,
+        "_recover_unavailable",
+        lambda d: (_ for _ in ()).throw(AssertionError("unexpected _recover_unavailable")),
+    )
+    drv = FakeCaptureDriver([EMPTY_SEARCH, INVALID_ORDER_SCREEN, SIGN_ON_SCREEN])
+    monkeypatch.setattr(auto_scanner, "MochaDriver", lambda: drv)
+    auto_scanner._remember_not_found("882580")
+
+    auto_scanner._stop.clear()
+    auto_scanner._loop()
+    auto_scanner._stop.clear()
+
+    assert len(waits) == 2
+    assert waits[1] == (auto_scanner.INCOMPLETE_RETRY_SEC, False)
+    health = auto_scanner.as400_health()
+    assert health["state"] == "err"
+    assert health["parked"] == "login"
