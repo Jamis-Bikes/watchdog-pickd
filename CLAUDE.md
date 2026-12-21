@@ -165,6 +165,8 @@ lunes a viernes de 06 a 19 h NY (`door.is_daytime_ny`) y ejecuta `LISTEN bay2_wo
   `com.antigravity.pickd-app` (o correr `./scripts/update.sh`; `FORCE_DEPS=1 ./scripts/update.sh`
   si hiciera falta reinstalar dependencias).
 - **Vuelta atrás:** quitar o vaciar `BAY2_WATCHER_DB_URL` en el `.env` de Bay 2 y reiniciar.
+- **Pendiente (preexistente):** un pedido que cumple 60 min mientras se teclea puede
+  publicarse; cerrar con una captura provisional hasta que door confirme `opening`.
 
 ## Actualizar: un push es el deploy (8 sep 2026)
 
