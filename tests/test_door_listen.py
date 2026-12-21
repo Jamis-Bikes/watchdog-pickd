@@ -1164,3 +1164,177 @@ def test_expired_order_request_discarded_locally_and_rejected_by_opening_update(
     )
     taken = auto_scanner._take_request(now=t_1004)
     assert taken is not None and taken["id"] == 2
+
+
+def test_rejected_started_ignores_following_result_not_in_as400(caplog):
+    import logging
+    from datetime import datetime, timedelta, timezone
+
+    from test_bay2_poll_work import FakeSupabase
+
+    t_1004 = datetime(2026, 12, 14, 15, 4, tzinfo=timezone.utc)
+    expired_63m = (t_1004 - timedelta(minutes=63)).isoformat()
+    client = FakeSupabase(
+        order_requests=[
+            {
+                "id": 11,
+                "order_number": "880011",
+                "status": "queued",
+                "attempts": 0,
+                "started_at": None,
+                "requested_at": expired_63m,
+                "purpose": "search",
+            }
+        ],
+        now=t_1004,
+    )
+    caplog.set_level(logging.INFO, logger="pickd-door")
+
+    assert (
+        door.resolve_order_request(
+            client,
+            {"kind": "started", "id": 11, "order_number": "880011"},
+            now=t_1004,
+        )
+        == "not queued"
+    )
+    assert (
+        door.resolve_order_request(
+            client,
+            {"kind": "result", "id": 11, "order_number": "880011", "outcome": "not_in_as400"},
+            now=t_1004,
+        )
+        == "ignored"
+    )
+    assert client.tables["as400_order_requests"][0]["status"] == "queued"
+    assert client.write_calls == [("as400_order_requests", client.write_calls[0][1])]
+    assert "ignoring result (not_in_as400) for rejected request 11" in caplog.text
+
+
+def test_rejected_started_ignores_following_captured_result_without_publish_or_send(caplog):
+    import logging
+    from datetime import datetime, timedelta, timezone
+
+    from test_bay2_poll_work import FakeSupabase
+
+    t_1004 = datetime(2026, 12, 14, 15, 4, tzinfo=timezone.utc)
+    expired_63m = (t_1004 - timedelta(minutes=63)).isoformat()
+    client = FakeSupabase(
+        order_requests=[
+            {
+                "id": 12,
+                "order_number": "880012",
+                "status": "queued",
+                "attempts": 0,
+                "started_at": None,
+                "requested_at": expired_63m,
+                "purpose": "search",
+            }
+        ],
+        now=t_1004,
+        captured_rpc_answer="send",
+    )
+    published = []
+    sent = []
+    caplog.set_level(logging.INFO, logger="pickd-door")
+
+    assert (
+        door.resolve_order_request(
+            client,
+            {"kind": "started", "id": 12, "order_number": "880012"},
+            now=t_1004,
+            publish_fn=lambda c, n: published.append(n) or True,
+            send_fn=lambda c: sent.append(1),
+        )
+        == "not queued"
+    )
+    assert (
+        door.resolve_order_request(
+            client,
+            {"kind": "result", "id": 12, "order_number": "880012", "outcome": "captured"},
+            now=t_1004,
+            publish_fn=lambda c, n: published.append(n) or True,
+            send_fn=lambda c: sent.append(1),
+        )
+        == "ignored"
+    )
+    assert published == []
+    assert sent == []
+    assert client.rpc_calls == []
+    assert client.tables["as400_order_requests"][0]["status"] == "queued"
+    assert "ignoring result (captured) for rejected request 12" in caplog.text
+
+
+def test_retried_started_after_network_drop_continues_when_row_already_opening():
+    from datetime import datetime, timedelta, timezone
+
+    from test_bay2_poll_work import FakeSupabase
+
+    t_1004 = datetime(2026, 12, 14, 15, 4, tzinfo=timezone.utc)
+    expired_63m = (t_1004 - timedelta(minutes=63)).isoformat()
+    client = FakeSupabase(
+        order_requests=[
+            {
+                "id": 13,
+                "order_number": "880013",
+                "status": "opening",  # first `started` landed before network drop
+                "attempts": 1,
+                "started_at": (t_1004 - timedelta(minutes=4)).isoformat(),
+                "requested_at": expired_63m,
+                "purpose": "search",
+            }
+        ],
+        now=t_1004,
+        captured_rpc_answer="send",
+    )
+    published = []
+    sent = []
+
+    assert (
+        door.resolve_order_request(
+            client,
+            {"kind": "started", "id": 13, "order_number": "880013", "attempts": 1},
+            now=t_1004,
+            publish_fn=lambda c, n: published.append(n) or True,
+            send_fn=lambda c: sent.append(1),
+        )
+        == "opening"
+    )
+    assert (
+        door.resolve_order_request(
+            client,
+            {"kind": "result", "id": 13, "order_number": "880013", "outcome": "captured"},
+            now=t_1004,
+            publish_fn=lambda c, n: published.append(n) or True,
+            send_fn=lambda c: sent.append(1),
+        )
+        == "sending"
+    )
+    assert published == ["880013"]
+    assert client.rpc_calls == [("as400_request_captured", {"p_request_id": 13})]
+    assert sent == [1]
+
+
+def test_scanner_stops_working_on_request_rejected_by_door(monkeypatch):
+    stored = []
+    monkeypatch.setattr(
+        auto_scanner.scanned_store,
+        "put",
+        lambda *a, **kw: stored.append(a),
+    )
+
+    def fake_capture(number, driver):
+        auto_scanner.mark_request_rejected(14)
+        return f"ORDER {number}"
+
+    out = auto_scanner.serve_request(
+        {"id": 14, "order_number": "880014", "attempts": 0},
+        object(),
+        capture_fn=fake_capture,
+        preview_fn=lambda t: {"order_number": "880014", "item_count": 1, "total_units": 1},
+    )
+
+    assert out == {"action": "request_closed", "number": "880014", "request": "rejected"}
+    assert stored == []
+    # Only the initial `started` event was posted — no `result` event.
+    assert [e["kind"] for e in auto_scanner._req_events] == ["started"]
