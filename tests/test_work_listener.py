@@ -242,6 +242,42 @@ def test_listen_confirmed_before_first_drain_and_notify_wakes_door():
     assert listener.has_pending_notify() is True
     assert listener.consume_notify() is True
     assert listener.consume_notify() is False
+    assert listener.has_listen_confirmed() is True
+    assert listener.consume_listen_confirmed() is True
+    assert listener.consume_listen_confirmed() is False
+
+
+def test_listen_confirmed_flag_set_only_on_new_listen_not_regular_notify():
+    listener_ref: list[WorkListener] = []
+    seen_confirmed: list[bool] = []
+    step = {"n": 0}
+
+    def notifies_fn(*, timeout=None, stop_after=None):
+        step["n"] += 1
+        if step["n"] == 1:
+            # Right after LISTEN confirmation, consume both flags before first NOTIFY.
+            assert listener_ref[0].consume_listen_confirmed() is True
+            assert listener_ref[0].consume_notify() is True
+            return iter([SimpleNamespace(channel="bay2_work", payload="as400_captures")])
+        seen_confirmed.append(listener_ref[0].has_listen_confirmed())
+        listener_ref[0].stop()
+        return iter(())
+
+    listener = WorkListener(
+        url=FAKE_URL,
+        cert_path=work_listener.DEFAULT_CA_CERT_PATH,
+        connect_fn=lambda u, c: FakeConn(notifies_fn=notifies_fn),
+        now_fn=lambda: DAY_UTC,
+        monotonic_fn=lambda: 10.0,
+        wait_fn=lambda d: None,
+    )
+    listener_ref.append(listener)
+
+    listener.run(max_cycles=1)
+
+    assert seen_confirmed == [False]
+    assert listener.has_pending_notify() is True
+    assert listener.has_listen_confirmed() is False
 
 
 def test_listen_failure_does_not_wake_and_backs_off():
