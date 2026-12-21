@@ -121,6 +121,7 @@ def _base_state(**over) -> dict:
         "requests_failing": False,
         "last_recover_requests": 100.0,
         "next_recover_requests_at": None,
+        "next_req_events_retry_at": None,
         "recover_failures": 0,
         "poll_work_missing": False,
         "poll_work_failures": 0,
@@ -1220,3 +1221,48 @@ def test_notifies_do_not_bypass_rpc_500_backoff_while_internal_events_still_drai
     assert client.rpc_calls == 2
     assert waits == [20.0, 19.0, 18.0, 17.0, 16.0, 40.0]
     assert drained_at == [100.0, 101.0, 102.0, 103.0, 104.0, 120.0]
+
+
+def test_failed_scanner_event_write_retries_at_poll_sec_without_calling_rpc(monkeypatch):
+    monkeypatch.setattr(work_listener, "listening", lambda: True)
+    monkeypatch.setattr(door, "heartbeat", lambda c, v: None)
+    monkeypatch.setattr(door, "recover_stuck", lambda c: 0)
+    monkeypatch.setattr(door, "recover_stuck_requests", lambda c: 0)
+    monkeypatch.setattr(
+        door,
+        "reconcile",
+        lambda c: {"published": 0, "unchanged": 0, "skipped": 0, "failed": 0},
+    )
+
+    attempts = {"n": 0, "fail": True}
+
+    def fake_drain(c):
+        attempts["n"] += 1
+        if attempts["fail"]:
+            raise RuntimeError("transient write error")
+        return 1
+
+    monkeypatch.setattr(door, "drain_order_request_events", fake_drain)
+
+    client = _ScriptedRpcClient([])
+    state = _base_state(
+        last_heartbeat=100.0,
+        last_reconcile=100.0,
+        last_poll_work=100.0,
+        last_recover_requests=100.0,
+    )
+
+    # At t=101, next heartbeat is 59 s away and recover_due is False.
+    door._run_loop_tick(client, "v1", state, now_mono=101.0)
+    assert attempts["n"] == 1
+    assert client.rpc_calls == 0
+    assert state["next_req_events_retry_at"] == 111.0
+    assert door._next_wait_delay(state, now_mono=101.0, is_listening=True) == 10.0
+
+    # At t=111, retry succeeds without calling bay2_poll_work; wait returns to heartbeat (t=160).
+    attempts["fail"] = False
+    door._run_loop_tick(client, "v1", state, now_mono=111.0)
+    assert attempts["n"] == 2
+    assert client.rpc_calls == 0
+    assert state["next_req_events_retry_at"] is None
+    assert door._next_wait_delay(state, now_mono=111.0, is_listening=True) == 49.0

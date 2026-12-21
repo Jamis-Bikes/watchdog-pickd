@@ -1008,17 +1008,22 @@ def _next_wait_delay(
     import work_listener
 
     next_poll_retry = state.get("next_poll_work_retry_at")
+    next_req_events_retry = state.get("next_req_events_retry_at")
     if not is_listening:
         if next_poll_retry is not None:
             return _until_open(min(poll_sec(now), max(0.0, next_poll_retry - now_mono)), now)
         return _until_open(poll_sec(now), now)
     if state.get("poll_work_missing"):
         if next_poll_retry is not None:
-            return _until_open(max(0.0, next_poll_retry - now_mono), now)
-        last_poll = state.get("last_poll_work")
-        if last_poll is None:
-            return 0.0
-        return _until_open(max(0.0, poll_sec(now) - (now_mono - last_poll)), now)
+            delay = max(0.0, next_poll_retry - now_mono)
+        else:
+            last_poll = state.get("last_poll_work")
+            if last_poll is None:
+                return 0.0
+            delay = max(0.0, poll_sec(now) - (now_mono - last_poll))
+        if next_req_events_retry is not None:
+            delay = min(delay, max(0.0, next_req_events_retry - now_mono))
+        return _until_open(delay, now)
 
     if next_poll_retry is None and (
         state.get("listen_drain_immediate") or work_listener.has_listen_confirmed()
@@ -1049,6 +1054,9 @@ def _next_wait_delay(
         if last_at is None:
             return 0.0
         remaining.append(max(0.0, interval - (now_mono - last_at)))
+
+    if next_req_events_retry is not None:
+        remaining.append(max(0.0, next_req_events_retry - now_mono))
 
     next_recover = state.get("next_recover_requests_at")
     if next_recover is not None:
@@ -1091,8 +1099,12 @@ def _run_loop_tick(
             state.get("last_recover_requests"), tick_mono, recover_requests_sec(), slack=0.5
         )
 
+    drain_done = False
+
     def _drain_and_recover() -> None:
+        nonlocal drain_done
         drain_order_request_events(client)
+        drain_done = True
         if recover_due:
             recover_stuck_requests(client)
             state["last_recover_requests"] = tick_mono
@@ -1100,6 +1112,10 @@ def _run_loop_tick(
             state["next_recover_requests_at"] = tick_mono + recover_requests_sec()
 
     req_ok = _run_order_requests_step(state, _drain_and_recover)
+    if drain_done:
+        state["next_req_events_retry_at"] = None
+    else:
+        state["next_req_events_retry_at"] = tick_mono + poll_sec(now)
     if not req_ok and recover_due:
         fails = int(state.get("recover_failures") or 0) + 1
         state["recover_failures"] = fails
@@ -1178,6 +1194,7 @@ def _loop() -> None:
         "requests_failing": False,
         "last_recover_requests": None,
         "next_recover_requests_at": None,
+        "next_req_events_retry_at": None,
         "recover_failures": 0,
         "poll_work_missing": False,
         "poll_work_failures": 0,
