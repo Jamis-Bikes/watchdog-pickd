@@ -115,11 +115,14 @@ def _base_state(**over) -> dict:
         "last_heartbeat": 100.0,
         "last_reconcile": 100.0,
         "last_poll_work": 100.0,
+        "work_poll_pending": False,
+        "listen_drain_immediate": False,
         "recovered_once": True,
         "requests_failing": False,
         "last_recover_requests": 100.0,
+        "next_recover_requests_at": None,
+        "recover_failures": 0,
         "poll_work_missing": False,
-        "order_requests_truncated": False,
     }
     s.update(over)
     return s
@@ -213,6 +216,12 @@ def test_listen_safety_sec_env_override(monkeypatch):
 def test_drain_repeats_on_20_captures_and_stops_below_20(monkeypatch):
     sent: list[str] = []
     monkeypatch.setattr(work_listener, "listening", lambda: True)
+    monkeypatch.setattr(door, "heartbeat", lambda c, v: None)
+    monkeypatch.setattr(
+        door,
+        "reconcile",
+        lambda c: {"published": 0, "unchanged": 0, "skipped": 0, "failed": 0},
+    )
     monkeypatch.setattr(
         door,
         "send_one",
@@ -234,56 +243,29 @@ def test_drain_repeats_on_20_captures_and_stops_below_20(monkeypatch):
             },
         ]
     )
-    state = _base_state()
+    state = _base_state(last_poll_work=100.0)
     work_listener.notify_event.set()
     door._run_loop_tick(client, "v1", state, now_mono=110.0)
+    assert client.rpc_calls == 1
+    assert len(sent) == 20
+    assert state["work_poll_pending"] is True
+    assert door._next_wait_delay(state, now_mono=110.0, is_listening=True) == 10.0
 
+    # Within poll_sec(): does not hit the RPC early.
+    door._run_loop_tick(client, "v1", state, now_mono=115.0)
+    assert client.rpc_calls == 1
+
+    # At poll_sec() slots: continues draining until below 20, then clears the flag.
+    door._run_loop_tick(client, "v1", state, now_mono=120.0)
+    assert client.rpc_calls == 2
+    assert len(sent) == 40
+    assert state["work_poll_pending"] is True
+
+    door._run_loop_tick(client, "v1", state, now_mono=130.0)
     assert client.rpc_calls == 3
     assert len(sent) == 43
     assert sent[0] == "1" and sent[-1] == "43"
-
-
-def test_drain_repeats_on_20_order_requests_and_guards_against_stuck_queue(monkeypatch):
-    monkeypatch.setattr(work_listener, "listening", lambda: True)
-
-    # Case A: batch progresses (20 new ids, then 4) → 2 calls and stops.
-    client_a = _ScriptedRpcClient(
-        [
-            {"captures_requested": [], "order_requests_queued": [_order_req(i) for i in range(20)]},
-            {
-                "captures_requested": [],
-                "order_requests_queued": [_order_req(i) for i in range(20, 24)],
-            },
-        ]
-    )
-    state_a = _base_state()
-    work_listener.notify_event.set()
-    door._run_loop_tick(client_a, "v1", state_a, now_mono=110.0)
-    assert client_a.rpc_calls == 2
-    assert state_a["order_requests_truncated"] is False
-
-    # Case B: same 20 queued rows returned twice → stops at 2 calls (no infinite loop),
-    # marks truncated, and re-polls once scanner drains an event leaving queue empty.
-    same_20 = [_order_req(i) for i in range(20)]
-    client_b = _ScriptedRpcClient(
-        [
-            {"captures_requested": [], "order_requests_queued": list(same_20)},
-            {"captures_requested": [], "order_requests_queued": list(same_20)},
-            {"captures_requested": [], "order_requests_queued": [_order_req(99)]},
-        ]
-    )
-    state_b = _base_state()
-    work_listener.notify_event.set()
-    door._run_loop_tick(client_b, "v1", state_b, now_mono=110.0)
-    assert client_b.rpc_calls == 2
-    assert state_b["order_requests_truncated"] is True
-
-    # Simulate scanner emptying its queue and posting a finished event.
-    auto_scanner._req_queue.clear()
-    monkeypatch.setattr(door, "drain_order_request_events", lambda c: 1)
-    door._run_loop_tick(client_b, "v1", state_b, now_mono=120.0)
-    assert client_b.rpc_calls == 3
-    assert state_b["order_requests_truncated"] is False
+    assert state["work_poll_pending"] is False
 
 
 def test_burst_of_notifies_during_processing_causes_single_extra_drain(monkeypatch):
@@ -299,6 +281,8 @@ def test_burst_of_notifies_during_processing_causes_single_extra_drain(monkeypat
         lambda c: {"published": 0, "unchanged": 0, "skipped": 0, "failed": 0},
     )
 
+    mono = {"t": 100.0}
+    monkeypatch.setattr(door.time, "monotonic", lambda: mono["t"])
     burst_sent = {"done": False}
     wait_calls = []
 
@@ -312,13 +296,16 @@ def test_burst_of_notifies_during_processing_causes_single_extra_drain(monkeypat
 
     monkeypatch.setattr(door, "send_one", fake_send)
 
-    class _StopAfterWait(threading.Event):
+    class _ScriptedWait(threading.Event):
         def wait(self, timeout=None):
             wait_calls.append(timeout)
+            if len(wait_calls) == 1:
+                mono["t"] += timeout
+                return True
             door._stop.set()
             return True
 
-    fake_event = _StopAfterWait()
+    fake_event = _ScriptedWait()
     monkeypatch.setattr(door, "auto_scanner_events", lambda: fake_event)
 
     client = _ScriptedRpcClient(
@@ -330,9 +317,10 @@ def test_burst_of_notifies_during_processing_causes_single_extra_drain(monkeypat
 
     door._loop()
 
-    # Initial poll (with burst of 5 notifies during send_one) + exactly 1 extra drain.
+    # Initial poll (with burst of 5 notifies during send_one) + 1 extra drain at poll_sec().
     assert client.rpc_calls == 2
-    assert len(wait_calls) == 1
+    assert wait_calls[0] == 10.0
+    assert len(wait_calls) == 2
 
 
 def test_not_listening_falls_back_to_10s_poll_schedule(monkeypatch):
@@ -587,15 +575,20 @@ def test_second_page_rpc_error_keeps_work_poll_pending(monkeypatch):
     state = _base_state(last_poll_work=100.0, work_poll_pending=False)
     work_listener.notify_event.set()
 
-    with pytest.raises(RuntimeError, match="second page boom"):
-        door._run_loop_tick(client, "v1", state, now_mono=110.0)
-
+    # Tick 1 at t=110 returns 20 captures → sticky flag stays True for next slot.
+    door._run_loop_tick(client, "v1", state, now_mono=110.0)
     assert state["work_poll_pending"] is True
-    assert client.rpc_calls == 2
+    assert client.rpc_calls == 1
     assert len(sent) == 20
 
-    # Next tick (no notify, before safety limit) retries and completes the drain.
-    door._run_loop_tick(client, "v1", state, now_mono=130.0)
+    # Tick 2 at t=120 fails → sticky flag STILL True.
+    with pytest.raises(RuntimeError, match="second page boom"):
+        door._run_loop_tick(client, "v1", state, now_mono=120.0)
+    assert state["work_poll_pending"] is True
+    assert client.rpc_calls == 2
+
+    # Tick 3 at t=140 (after backoff, no notify, before safety limit) drains #21 and clears.
+    door._run_loop_tick(client, "v1", state, now_mono=140.0)
     assert state["work_poll_pending"] is False
     assert client.rpc_calls == 3
     assert sent[-1] == "21"
@@ -737,11 +730,11 @@ def test_stock_reread_reverts_to_short_ttl_on_rpc_404_and_rpc_error(monkeypatch,
 
     if mode == "missing_404":
         client = _ScriptedRpcClient([], missing_exc=RuntimeError("PGRST202 404 not found"))
-        door._poll_and_drain_work(client, _base_state(), req_ok=True, is_listening=True)
+        door._poll_once(client, _base_state(), req_ok=True, is_listening=True)
     else:
         client = _ScriptedRpcClient([], missing_exc=RuntimeError("500 internal error"))
         with pytest.raises(RuntimeError, match="500 internal error"):
-            door._poll_and_drain_work(client, _base_state(), req_ok=True, is_listening=True)
+            door._poll_once(client, _base_state(), req_ok=True, is_listening=True)
 
     # Even while listener is still True, RPC failure/404 cleared the long TTL.
     mono["t"] = 135.0
@@ -749,9 +742,8 @@ def test_stock_reread_reverts_to_short_ttl_on_rpc_404_and_rpc_error(monkeypatch,
     assert reads == [135.0]
 
 
-def test_drain_hitting_max_passes_keeps_work_poll_pending_and_continues(monkeypatch):
+def test_notify_3s_after_rpc_is_served_at_10s_not_300s(monkeypatch):
     monkeypatch.setattr(work_listener, "listening", lambda: True)
-    monkeypatch.setattr(door, "MAX_DRAIN_PASSES", 2)
     monkeypatch.setattr(door, "heartbeat", lambda c, v: None)
     monkeypatch.setattr(door, "recover_stuck", lambda c: 0)
     monkeypatch.setattr(door, "drain_order_request_events", lambda c: 0)
@@ -769,41 +761,39 @@ def test_drain_hitting_max_passes_keeps_work_poll_pending_and_continues(monkeypa
     )
     client = _ScriptedRpcClient(
         [
-            {
-                "captures_requested": [_capture(i) for i in range(1, 21)],
-                "order_requests_queued": [],
-            },
-            {
-                "captures_requested": [_capture(i) for i in range(21, 41)],
-                "order_requests_queued": [],
-            },
-            {"captures_requested": [_capture(41)], "order_requests_queued": []},
+            {"captures_requested": [], "order_requests_queued": []},
+            {"captures_requested": [_capture(55)], "order_requests_queued": []},
         ]
     )
-    state = _base_state(last_poll_work=100.0, work_poll_pending=False)
+    state = _base_state(last_poll_work=None)
 
+    # Initial clean RPC at t=100.
     work_listener.notify_event.set()
+    door._run_loop_tick(client, "v1", state, now_mono=100.0)
+    assert client.rpc_calls == 1
+    assert state["work_poll_pending"] is False
+
+    # Notify arrives 3 s later (t=103): kept pending until t=110 (7 s wait).
+    work_listener.notify_event.set()
+    door._run_loop_tick(client, "v1", state, now_mono=103.0)
+    assert client.rpc_calls == 1
+    assert state["work_poll_pending"] is True
+    assert door._next_wait_delay(state, now_mono=103.0, is_listening=True) == 7.0
+
+    # At t=109: still waiting for the 10 s mark.
+    door._run_loop_tick(client, "v1", state, now_mono=109.0)
+    assert client.rpc_calls == 1
+
+    # At t=110: served right at 10 s (not 300 s) and pending clears.
     door._run_loop_tick(client, "v1", state, now_mono=110.0)
     assert client.rpc_calls == 2
-    assert len(sent) == 40
-    assert state["work_poll_pending"] is True
-    # Cooldown enforces at least poll_sec() (10 s) before continuing, never 0.0.
-    assert door._next_wait_delay(state, now_mono=110.0, is_listening=True) == 10.0
-
-    # Before cooldown expires (t=115.0): does not call the RPC yet.
-    door._run_loop_tick(client, "v1", state, now_mono=115.0)
-    assert client.rpc_calls == 2
-
-    # After poll_sec() (t=120.0, no notify): continues and drains #41.
-    door._run_loop_tick(client, "v1", state, now_mono=120.0)
-    assert client.rpc_calls == 3
-    assert len(sent) == 41 and sent[-1] == "41"
+    assert sent == ["55"]
     assert state["work_poll_pending"] is False
-    assert door._next_wait_delay(state, now_mono=120.0, is_listening=True) > 0.0
 
 
-def test_alternating_order_same_20_rows_does_not_loop_and_throttles_to_poll_sec(monkeypatch):
-    monkeypatch.setattr(work_listener, "listening", lambda: True)
+def test_offhours_saturated_poll_does_not_block_6am_and_listen_confirm_is_immediate(monkeypatch):
+    from datetime import datetime
+
     monkeypatch.setattr(door, "heartbeat", lambda c, v: None)
     monkeypatch.setattr(door, "recover_stuck", lambda c: 0)
     monkeypatch.setattr(door, "drain_order_request_events", lambda c: 0)
@@ -813,55 +803,122 @@ def test_alternating_order_same_20_rows_does_not_loop_and_throttles_to_poll_sec(
         "reconcile",
         lambda c: {"published": 0, "unchanged": 0, "skipped": 0, "failed": 0},
     )
-    monkeypatch.setattr(door, "send_one", lambda c, row, **kw: {"action": "sent"})
 
-    asc_reqs = [_order_req(i) for i in range(1, 21)]
-    desc_reqs = list(reversed(asc_reqs))
-    asc_caps = [_capture(i) for i in range(1, 21)]
-    desc_caps = list(reversed(asc_caps))
+    # Use real NY schedule instead of the autouse daytime monkeypatch.
+    def orig_is_daytime(dt):
+        local = dt.astimezone(NY)
+        return local.weekday() < 5 and door.DAY_START_HOUR <= local.hour < door.DAY_END_HOUR
 
-    class _AlternatingClient:
+    monkeypatch.setattr(door, "is_daytime_ny", orig_is_daytime)
+
+    # Case A: 05:59:50 NY (off-hours, no listener) gets 20 rows; at 06:00:00 NY
+    # live poll_sec(now) is 10 s (not 300 s), so it polls right away.
+    t_055950 = datetime(2026, 12, 14, 5, 59, 50, tzinfo=NY)
+    t_060000 = datetime(2026, 12, 14, 6, 0, 0, tzinfo=NY)
+    client_a = _ScriptedRpcClient(
+        [
+            {"captures_requested": [], "order_requests_queued": [_order_req(i) for i in range(20)]},
+            {"captures_requested": [], "order_requests_queued": []},
+        ]
+    )
+    state_a = _base_state(last_poll_work=None)
+    monkeypatch.setattr(work_listener, "listening", lambda: False)
+    door._run_loop_tick(client_a, "v1", state_a, now_mono=100.0, now=t_055950)
+    assert client_a.rpc_calls == 1
+    assert state_a["work_poll_pending"] is True
+
+    monkeypatch.setattr(work_listener, "listening", lambda: True)
+    assert door._next_wait_delay(state_a, now_mono=110.0, is_listening=True, now=t_060000) == 0.0
+    door._run_loop_tick(client_a, "v1", state_a, now_mono=110.0, now=t_060000)
+    assert client_a.rpc_calls == 2
+    assert state_a["work_poll_pending"] is False
+
+    # Case B: 05:59:57 NY polled 20 rows (only 3 s ago); at 06:00:00 NY a fresh
+    # LISTEN confirmation drains immediately without waiting for poll_sec().
+    t_055957 = datetime(2026, 12, 14, 5, 59, 57, tzinfo=NY)
+    client_b = _ScriptedRpcClient(
+        [
+            {"captures_requested": [], "order_requests_queued": [_order_req(i) for i in range(20)]},
+            {"captures_requested": [], "order_requests_queued": []},
+        ]
+    )
+    state_b = _base_state(last_poll_work=None)
+    monkeypatch.setattr(work_listener, "listening", lambda: False)
+    door._run_loop_tick(client_b, "v1", state_b, now_mono=107.0, now=t_055957)
+    assert client_b.rpc_calls == 1
+
+    monkeypatch.setattr(work_listener, "listening", lambda: True)
+    work_listener.listen_confirmed_event.set()
+    work_listener.notify_event.set()
+    assert door._next_wait_delay(state_b, now_mono=110.0, is_listening=True, now=t_060000) == 0.0
+    door._run_loop_tick(client_b, "v1", state_b, now_mono=110.0, now=t_060000)
+    assert client_b.rpc_calls == 2
+    assert state_b["work_poll_pending"] is False
+    assert state_b["listen_drain_immediate"] is False
+
+
+@pytest.mark.parametrize("is_listening", [True, False])
+def test_alternating_subsets_of_35_tied_orders_at_most_one_rpc_per_poll_sec(
+    monkeypatch, is_listening
+):
+    monkeypatch.setattr(work_listener, "listening", lambda: is_listening)
+    monkeypatch.setattr(door, "heartbeat", lambda c, v: None)
+    monkeypatch.setattr(door, "recover_stuck", lambda c: 0)
+    monkeypatch.setattr(door, "drain_order_request_events", lambda c: 0)
+    monkeypatch.setattr(door, "recover_stuck_requests", lambda c: 0)
+    monkeypatch.setattr(
+        door,
+        "reconcile",
+        lambda c: {"published": 0, "unchanged": 0, "skipped": 0, "failed": 0},
+    )
+
+    batch_a = [_order_req(i) for i in range(1, 21)]
+    batch_b = [_order_req(i) for i in range(16, 36)]
+
+    class _AlternatingSubsetsClient:
         def __init__(self):
             self.rpc_calls = 0
 
         def rpc(self, name, params=None):
             self.rpc_calls += 1
-            even = (self.rpc_calls % 2) == 0
-            data = {
-                "captures_requested": desc_caps if even else asc_caps,
-                "order_requests_queued": desc_reqs if even else asc_reqs,
-                "stock_reread": {},
-            }
-            return _FakeRpcResult(data)
+            rows = batch_a if (self.rpc_calls % 2) == 1 else batch_b
+            return _FakeRpcResult(
+                {"captures_requested": [], "order_requests_queued": rows, "stock_reread": {}}
+            )
 
-    client = _AlternatingClient()
-    state = _base_state(last_heartbeat=100.0, last_reconcile=100.0, last_poll_work=100.0)
+    client = _AlternatingSubsetsClient()
+    state = _base_state(last_heartbeat=100.0, last_reconcile=100.0, last_poll_work=None)
 
-    # Tick at t=100: detects identical sets on pass 2 (never runs 25 passes), cools down 10 s.
-    work_listener.notify_event.set()
-    door._run_loop_tick(client, "v1", state, now_mono=100.0)
-    assert client.rpc_calls == 2
-    assert door._next_wait_delay(state, now_mono=100.0, is_listening=True) == 10.0
-
-    # Frequent notifies/ticks across 30 s: at most 1 RPC every 10 s once stuck is detected.
-    for t in (101.0, 105.0):
+    if is_listening:
         work_listener.notify_event.set()
-        door._run_loop_tick(client, "v1", state, now_mono=t)
-    assert client.rpc_calls == 2
+        door._run_loop_tick(client, "v1", state, now_mono=100.0)
+        assert client.rpc_calls == 1
+        assert state["work_poll_pending"] is True
+        assert door._next_wait_delay(state, now_mono=100.0, is_listening=True) == 10.0
 
-    door._run_loop_tick(client, "v1", state, now_mono=110.0)
-    assert client.rpc_calls == 3
-    assert door._next_wait_delay(state, now_mono=110.0, is_listening=True) == 10.0
+        # Rapid notifies inside the 10 s interval do not trigger extra RPCs.
+        for t in (101.0, 105.0):
+            work_listener.notify_event.set()
+            door._run_loop_tick(client, "v1", state, now_mono=t)
+        assert client.rpc_calls == 1
 
-    for t in (112.0, 115.0):
-        work_listener.notify_event.set()
-        door._run_loop_tick(client, "v1", state, now_mono=t)
-    assert client.rpc_calls == 3
+        door._run_loop_tick(client, "v1", state, now_mono=110.0)
+        assert client.rpc_calls == 2
+        for t in (112.0, 115.0):
+            work_listener.notify_event.set()
+            door._run_loop_tick(client, "v1", state, now_mono=t)
+        assert client.rpc_calls == 2
 
-    door._run_loop_tick(client, "v1", state, now_mono=120.0)
-    assert client.rpc_calls == 4
-    door._run_loop_tick(client, "v1", state, now_mono=130.0)
-    assert client.rpc_calls == 5
+        door._run_loop_tick(client, "v1", state, now_mono=120.0)
+        assert client.rpc_calls == 3
+        door._run_loop_tick(client, "v1", state, now_mono=130.0)
+        assert client.rpc_calls == 4
+    else:
+        # Without listener, exactly 1 RPC per tick (origin/main behavior).
+        for idx, t in enumerate((100.0, 110.0, 120.0, 130.0), start=1):
+            door._run_loop_tick(client, "v1", state, now_mono=t)
+            assert client.rpc_calls == idx
+            assert door._next_wait_delay(state, now_mono=t, is_listening=False) == 10.0
 
 
 def test_app_shutdown_order_signals_workers_then_listener_then_joins(monkeypatch, caplog):
@@ -942,11 +999,11 @@ def test_35_order_requests_full_started_result_cycle_drains_remaining_15(monkeyp
     work_listener.notify_event.set()
     door._run_loop_tick(client, "v1", state, now_mono=110.0)
 
-    # First batch brings 20 rows and marks truncated.
+    # First batch brings 20 rows and keeps the sticky pending flag set.
     assert [r["id"] for r in auto_scanner._req_queue] == list(range(1, 21))
-    assert state["order_requests_truncated"] is True
+    assert state["work_poll_pending"] is True
 
-    # Real scanner cycle: take each of the 20 queued rows, post started -> result.
+    # Real scanner cycle finishes all 20 INSIDE the 10 s rate-limit interval (t=119).
     while auto_scanner._req_queue:
         req = auto_scanner._take_request()
         assert req is not None
@@ -963,10 +1020,15 @@ def test_35_order_requests_full_started_result_cycle_drains_remaining_15(monkeyp
         )
         auto_scanner._request_done()
 
-    # Next tick (NO new notify, well before 300 s) drains the events into DB and
-    # automatically fetches the remaining 15 queued rows.
-    door._run_loop_tick(client, "v1", state, now_mono=120.0)
-    assert [r["id"] for r in auto_scanner._req_queue] == list(range(21, 36))
-    assert state["order_requests_truncated"] is False
+    # At t=119: events are drained into DB, rate limit defers RPC by 1 s, and pending is KEPT.
+    door._run_loop_tick(client, "v1", state, now_mono=119.0)
+    assert auto_scanner._req_queue == []
+    assert state["work_poll_pending"] is True
+    assert door._next_wait_delay(state, now_mono=119.0, is_listening=True) == 1.0
     closed = [r for r in client.tables["as400_order_requests"] if r["status"] == "not_in_as400"]
     assert len(closed) == 20
+
+    # At t=120 (NO new notify, NO new events): automatically fetches the remaining 15.
+    door._run_loop_tick(client, "v1", state, now_mono=120.0)
+    assert [r["id"] for r in auto_scanner._req_queue] == list(range(21, 36))
+    assert state["work_poll_pending"] is False
