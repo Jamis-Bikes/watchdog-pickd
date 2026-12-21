@@ -33,6 +33,7 @@ CHANNEL = "bay2_work"
 DEFAULT_CA_CERT_PATH = Path(__file__).resolve().parent / "certs" / "prod-ca-2021.crt"
 BACKOFF_INITIAL_SEC = 1.0
 BACKOFF_MAX_SEC = 60.0
+BACKOFF_RESET_SEC = 60.0
 NOTIFY_TIMEOUT_SEC = 5.0
 QUERY_TIMEOUT_SEC = 5.0
 KEEPALIVE_PING_SEC = 180.0
@@ -268,6 +269,7 @@ class WorkListener:
         notify_timeout_sec: float = NOTIFY_TIMEOUT_SEC,
         query_timeout_sec: float | None = None,
         ping_interval_sec: float | None = None,
+        backoff_reset_sec: float = BACKOFF_RESET_SEC,
         offhours_check_sec: float = OFFHOURS_CHECK_SEC,
     ) -> None:
         self._url = url
@@ -285,6 +287,7 @@ class WorkListener:
         self._notify_timeout_sec = notify_timeout_sec
         self._query_timeout_sec = query_timeout_sec
         self._ping_interval_sec = ping_interval_sec
+        self._backoff_reset_sec = backoff_reset_sec
         self._offhours_check_sec = offhours_check_sec
         self._conn_lock = threading.Lock()
         self._active_conn = None
@@ -405,6 +408,7 @@ class WorkListener:
 
             conn = None
             was_listening = False
+            connected_at: float | None = None
             try:
                 conn = self._connect_fn(self._url, self._cert_path)
                 self._set_active_conn(conn)
@@ -418,13 +422,13 @@ class WorkListener:
                 self._run_bounded(lambda: conn.execute(f"LISTEN {CHANNEL}"), q_timeout)
                 if self._stop.is_set():
                     break
-                attempt = 0
                 was_listening = True
+                connected_at = self._monotonic_fn()
                 self._set_listening(True, wake_on_drop=False)
                 log.info("work_listener: listening on %s", CHANNEL)
                 # LISTEN is confirmed: wake the door once to drain anything missed.
                 self._signal_notify()
-                last_ping = self._monotonic_fn()
+                last_ping = connected_at
                 ping_interval = (
                     self._ping_interval_sec if self._ping_interval_sec is not None else ping_sec()
                 )
@@ -447,12 +451,19 @@ class WorkListener:
                         was_listening = False
                         break
 
+                    now_mono = self._monotonic_fn()
+                    if (
+                        attempt > 0
+                        and connected_at is not None
+                        and (now_mono - connected_at) >= self._backoff_reset_sec
+                    ):
+                        attempt = 0
+
                     if received:
-                        last_ping = self._monotonic_fn()
+                        last_ping = now_mono
                         self._signal_notify()
                         continue
 
-                    now_mono = self._monotonic_fn()
                     if (now_mono - last_ping) >= ping_interval:
                         self._run_bounded(lambda: conn.execute("SELECT 1"), q_timeout)
                         last_ping = now_mono
@@ -463,6 +474,11 @@ class WorkListener:
                 if self._stop.is_set():
                     was_listening = False
                     break
+                if (
+                    connected_at is not None
+                    and (self._monotonic_fn() - connected_at) >= self._backoff_reset_sec
+                ):
+                    attempt = 0
                 attempt += 1
                 delay = backoff_delay(attempt)
                 safe = _safe_error(exc)
