@@ -41,13 +41,17 @@ Daemon de la MacBook de Bay 2 que maneja el AS400 (Mocha TN5250) para PickD: cap
 > (3) sin orden conocida con la que probar nunca se reinicia (barrido → `not_found`, petición →
 > `retry`/`incomplete` hasta fallar al 3er intento);
 > (4) cualquier fallo posterior a un `Invalid` (prueba con la conocida, aunque sea `CaptureError`
-> tras F5 sin `.screen`, o retecleo de la petición) pasa por un único punto de decisión
+> tras F5 sin `.screen`, retecleo de la petición, o reintento inmediato tras un reinicio nacido de
+> un `Invalid` con `allow_restart=False`) pasa por un único punto de decisión
 > (`_after_invalid_failure`), que **relee la pantalla actual** del terminal (si la lectura falla,
 > se trata como bloqueado), aplica `blocks_restart`, `OPERATOR_SCREENS`, backoff y tope de 1 intento
 > de reinicio por número cada 20 min (`SCAN_INVALID_RESTART_COOLDOWN_SEC`), salga bien o mal. Desde
 > ahí nunca sale `unavailable`: devuelve `incomplete` (o `retry`/`incomplete` en petición) con
 > `as400_ok=False` y `as400_parked` para que el latido no marque el AS400 sano sin disparar
 > `_recover_unavailable` ni `bootstrap_session`.
+> - **Pendiente (preexistente):** al paginar artículos tras F5 en `as400_capture.py`, puede pulsar
+>   `Enter` una vez sobre una pantalla ajena (`Sign On`, desconexión, `Customer Display`) antes de
+>   detenerse por pantalla estancada.
 
 > **Una orden pedida desde la búsqueda de PickD se teclea antes que el barrido, sin mover el
 > cursor (5 nov 2026, PR 2 de `docs/prds/ask-as400-from-search.md` en pickd-docs).** El board deja una

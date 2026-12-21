@@ -676,6 +676,7 @@ def run_scan_step(
 
     session_err = None
     dead_screen = None
+    restarted_from_invalid = False
     try:
         text = capture_fn(str(n), driver)
     except OrderVoidSkip:
@@ -721,6 +722,7 @@ def run_scan_step(
                 "as400_ok": False,
                 "as400_parked": parked,
             }
+        restarted_from_invalid = True
     except AS400ManualLoginRequired:
         _clear_session_alive()
         return {"action": "unavailable", "number": str(n)}
@@ -794,16 +796,46 @@ def run_scan_step(
             "as400_parked": parked,
         }
     except AS400SessionClosed as e2:
+        if restarted_from_invalid:
+            _, parked = _after_invalid_failure(
+                driver, e2, n, "sweep", restart_fn=restart_fn, allow_restart=False
+            )
+            return {
+                "action": "incomplete",
+                "number": str(n),
+                "as400_ok": False,
+                "as400_parked": parked,
+            }
         _clear_session_alive()
         parked = _park_if_session_fine(n, e2, driver, capture_fn, start=start)
         if parked is not None:
             _clear_not_found()
             return parked
         return {"action": "unavailable", "number": str(n)}
-    except (AS400Disconnected, AS400ManualLoginRequired):
+    except (AS400Disconnected, AS400ManualLoginRequired) as e2:
+        if restarted_from_invalid:
+            _, parked = _after_invalid_failure(
+                driver, e2, n, "sweep", restart_fn=restart_fn, allow_restart=False
+            )
+            return {
+                "action": "incomplete",
+                "number": str(n),
+                "as400_ok": False,
+                "as400_parked": parked,
+            }
         _clear_session_alive()
         return {"action": "unavailable", "number": str(n)}
-    except CaptureError:
+    except CaptureError as e2:
+        if restarted_from_invalid:
+            _, parked = _after_invalid_failure(
+                driver, e2, n, "sweep", restart_fn=restart_fn, allow_restart=False
+            )
+            return {
+                "action": "incomplete",
+                "number": str(n),
+                "as400_ok": False,
+                "as400_parked": parked,
+            }
         return {"action": "incomplete", "number": str(n)}
 
     return _finish_scan_capture(n, text, preview_fn)
