@@ -38,6 +38,7 @@ NOTIFY_TIMEOUT_SEC = 5.0
 QUERY_TIMEOUT_SEC = 5.0
 KEEPALIVE_PING_SEC = 180.0
 OFFHOURS_CHECK_SEC = 60.0
+STOP_JOIN_TIMEOUT_SEC = 5.0
 
 
 def db_url() -> str | None:
@@ -311,6 +312,7 @@ class WorkListener:
 
     def stop(self) -> None:
         self._stop.set()
+        self._abort_active_conn()
 
     def _wake(self) -> None:
         cb = self._on_wake
@@ -543,7 +545,10 @@ def start_listener(*, on_wake: Callable[[], None] | None = None) -> bool:
     """Start the background LISTEN thread if configured and `psycopg` is available."""
     global _listener, _thread, _logged_disabled
     with _state_lock:
-        if _thread and _thread.is_alive():
+        if _thread is not None and _thread.is_alive():
+            if _listener is not None and _listener._stop.is_set():
+                log.warning("work_listener: previous thread is still stopping — skipping start")
+                return False
             if on_wake is not None and _listener is not None:
                 _listener._on_wake = on_wake
             return True
@@ -584,19 +589,37 @@ def start_listener(*, on_wake: Callable[[], None] | None = None) -> bool:
         return True
 
 
-def stop_listener() -> None:
-    global _thread
+def stop_listener(*, timeout: float = STOP_JOIN_TIMEOUT_SEC) -> bool:
+    """Signal the listener thread to stop and wait up to `timeout` seconds for exit.
+
+    Keeps `_thread` while it is still alive so an immediate `start_listener()` cannot
+    open a second concurrent session. Returns True once stopped.
+    """
+    global _listener, _thread
     with _state_lock:
         listener = _listener
-        _thread = None
+        thread = _thread
     if listener is not None:
         listener.stop()
-        listener._listening.clear()
+    if thread is not None and thread is not threading.current_thread():
+        thread.join(timeout=timeout)
+    with _state_lock:
+        stopped = thread is None or not thread.is_alive()
+        if stopped:
+            if listener is not None:
+                listener._listening.clear()
+            if _thread is thread:
+                _thread = None
+            if _listener is listener:
+                _listener = None
+        else:
+            log.warning("work_listener: thread did not stop within %.1fs", timeout)
+        return stopped
 
 
 def _reset_for_tests() -> None:
     global _listener, _thread, _logged_disabled
-    stop_listener()
+    stop_listener(timeout=2.0)
     with _state_lock:
         notify_event.clear()
         _listener = None

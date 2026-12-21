@@ -25,7 +25,9 @@ from __future__ import annotations  # PEP 563: keep "dict | None" annotations wo
 import json
 import logging
 import os
+import signal
 import subprocess
+import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -35,7 +37,7 @@ load_dotenv()  # must run before importing modules that read env at import time
 
 import auto_update  # noqa: E402
 import door  # noqa: E402
-from auto_scanner import start_auto_scanner  # noqa: E402
+from auto_scanner import start_auto_scanner, stop_auto_scanner  # noqa: E402
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s  %(message)s", datefmt="%H:%M:%S")
 
@@ -103,11 +105,35 @@ def make_server(port: int = PORT) -> ThreadingHTTPServer:
     return ThreadingHTTPServer(("127.0.0.1", port), Handler)
 
 
-if __name__ == "__main__":
+def run() -> None:
     start_auto_scanner()
     # A merge to main is the deploy: this watches origin and runs update.sh, but
     # only when no capture is running and nobody is using the Mac. See auto_update.py.
     auto_update.start_auto_update()
     # The door: publish the scan cache to PickD, execute the requests PickD makes.
     door.start_door()
-    make_server().serve_forever()
+
+    server = make_server()
+
+    def _shutdown_handler(signum, frame) -> None:
+        threading.Thread(target=server.shutdown, daemon=True, name="app-shutdown").start()
+
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            signal.signal(sig, _shutdown_handler)
+        except ValueError:
+            pass  # not running on the main thread
+
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+        door.stop_door()
+        auto_update.stop_auto_update()
+        stop_auto_scanner()
+
+
+if __name__ == "__main__":
+    run()
