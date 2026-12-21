@@ -192,6 +192,7 @@ _req_lock = threading.Lock()
 _req_queue: list[dict] = []  # {id, order_number, attempts, started_at}, en orden
 _req_current: dict | None = None  # la que se está tecleando
 _req_events: list[dict] = []  # lo que la puerta tiene que escribir, en orden
+_req_rejected: set = set()  # ids cuyo `started` rechazó la puerta
 # La puerta espera en este evento entre ticks: el resultado de una petición se
 # escribe en menos de un segundo, sin esperar a los 10 s del sondeo.
 request_events_ready = threading.Event()
@@ -719,7 +720,23 @@ def _post_request_event(event: dict) -> None:
 def _request_done() -> None:
     global _req_current
     with _req_lock:
+        if _req_current is not None:
+            _req_rejected.discard(_req_current["id"])
         _req_current = None
+
+
+def mark_request_rejected(rid) -> None:
+    """Called by the door when `started` was rejected: stop working on `rid`."""
+    with _req_lock:
+        _req_rejected.add(rid)
+        _req_queue[:] = [r for r in _req_queue if r.get("id") != rid]
+        if not _req_queue:
+            _request.clear()
+
+
+def _is_request_rejected(rid) -> bool:
+    with _req_lock:
+        return rid in _req_rejected
 
 
 def peek_request_event() -> dict | None:
@@ -776,6 +793,9 @@ def serve_request(req: dict, driver, *, capture_fn=capture_order, preview_fn=Non
     )
 
     def result(outcome: str, action: str, detail: str | None = None) -> dict:
+        if _is_request_rejected(rid):
+            log.info("auto-scan: request %s (#%s) was rejected — dropping %s", rid, number, outcome)
+            return {"action": "request_closed", "number": number, "request": "rejected"}
         _post_request_event(
             {
                 "kind": "result",
@@ -797,6 +817,8 @@ def serve_request(req: dict, driver, *, capture_fn=capture_order, preview_fn=Non
         except OrderNotFound:
             return result("not_in_as400", "request_closed")
         except AS400SessionClosed as e:
+            if _is_request_rejected(rid):
+                return result("rejected", "request_closed")
             known = _another_order_opens(number, e, driver, capture_fn)
             if known is not None:
                 return result("wont_open", "request_closed", f"#{known} opens")
@@ -809,6 +831,8 @@ def serve_request(req: dict, driver, *, capture_fn=capture_order, preview_fn=Non
             # A medias (sin END OF ORDER, el operario tomó el teclado…).
             return result("retry", "incomplete", f"{type(e).__name__}: {e}"[:300])
 
+        if _is_request_rejected(rid):
+            return result("rejected", "request_closed")
         preview = preview_fn(text)
         meta = _meta_from_preview(preview)
         # La misma regla que el barrido: cabecera completa, cero líneas y el
@@ -822,6 +846,8 @@ def serve_request(req: dict, driver, *, capture_fn=capture_order, preview_fn=Non
             return result("void", "request_closed")
         if not meta.get("order_number") or not (meta.get("item_count") or 0):
             return result("retry", "incomplete", "the capture parsed to no order")
+        if _is_request_rejected(rid):
+            return result("rejected", "request_closed")
         scanned_store.put(number, text, meta, source="pickd_request")
         return result("captured", "captured")
     finally:
