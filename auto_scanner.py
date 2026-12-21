@@ -1184,30 +1184,11 @@ def serve_request(
                     as400_parked=parked,
                 )
         except AS400SessionClosed as e:
-            _clear_session_alive()
-            dead_screen = getattr(e, "screen", None)
-            if is_empty_order_search_screen(dead_screen or ""):
-                status, known, probe_err = _probe_known_order(number, driver, capture_fn)
-                if status == "alive":
-                    _note_session_alive(known)
-                    return result("wont_open", "request_closed", f"#{known} opens")
-                if status == "failed":
-                    log.info(
-                        "auto-scan: #%s did not open and neither did #%s (%s)",
-                        number,
-                        known,
-                        probe_err,
-                    )
-                    dead_screen = getattr(probe_err, "screen", None) or dead_screen
-            # Ni ésta ni la última: es la sesión. Reiniciamos aquí directamente
-            # (bootstrap_session no reinicia una pantalla congelada de Order Inquiry)
-            # y la petición vuelve a la cola.
-            outcome = _restart_dead_session(number, driver, dead_screen, restart_fn, e)
-            if outcome == "blocked" and (
-                session_keeper.blocks_restart(dead_screen)
-                or (dead_screen and classify_screen(dead_screen) in OPERATOR_SCREENS)
-            ):
-                return result("retry", "incomplete", f"session: {e}"[:300])
+            known = _another_order_opens(number, e, driver, capture_fn)
+            if known is not None:
+                return result("wont_open", "request_closed", f"#{known} opens")
+            # Ni ésta ni la última: es la sesión. Vuelve a la cola y el bucle
+            # sigue el camino de reinicio de siempre.
             return result("retry", "unavailable", f"session: {e}"[:300])
         except (AS400Disconnected, AS400ManualLoginRequired) as e:
             _clear_session_alive()

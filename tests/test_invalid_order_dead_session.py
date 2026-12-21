@@ -1096,3 +1096,30 @@ def test_invalid_probe_failure_marks_as400_unhealthy_without_recovering(monkeypa
     health = auto_scanner.as400_health()
     assert health["state"] == "err"
     assert health["parked"] == "login"
+
+
+def test_serve_request_empty_search_matches_main_without_direct_restart(monkeypatch):
+    """Hallazgo 2 (4ta revisión de Codex): búsqueda vacía en serve_request no
+    reinicia directo; queda exactamente como origin/main."""
+    _seed_known("882579")
+    monkeypatch.setenv("AS400_PAGE_WAIT", "0")
+    monkeypatch.setenv("AS400_POLL_INTERVAL", "0")
+    monkeypatch.setenv("AS400_REFRESH_TIMEOUT", "0")
+    monkeypatch.setattr(auto_scanner, "operator_idle_seconds", lambda: 120.0)
+    monkeypatch.setattr(auto_scanner, "ignoring_operator", lambda: False)
+    restarts = []
+    drv = FakeCaptureDriver(
+        [EMPTY_SEARCH, EMPTY_SEARCH, EMPTY_SEARCH, HEADER_882579, CUSTOMER_DISPLAY_SCREEN]
+    )
+
+    r = auto_scanner.serve_request(
+        {"id": 201, "order_number": "882580", "attempts": 0},
+        drv,
+        capture_fn=lambda n, d: capture_order(n, d, page_wait=0),
+        preview_fn=_preview,
+        restart_fn=lambda d, dead_screen=None: restarts.append(dead_screen),
+    )
+
+    assert r == {"action": "unavailable", "number": "882580", "request": "retry"}
+    assert restarts == []
+    assert "f5" in drv.keys
