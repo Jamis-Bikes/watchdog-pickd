@@ -37,7 +37,7 @@ import re
 import subprocess
 import threading
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import scanned_store
 import session_keeper
@@ -597,21 +597,54 @@ def _another_order_opens(n, err: Exception, driver, capture_fn) -> int | None:
 
 
 REQUEST_EXPIRE_SEC = 3600.0
+_ISO_TS_RE = re.compile(
+    r"^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2}):(\d{2})"
+    r"(?:\.(\d{1,9}))?"
+    r"(?:([Zz])|([+-])(\d{2})(?::?(\d{2}))?)?$"
+)
+
+
+def _parse_request_timestamp(raw) -> datetime | None:
+    """Parse PostgreSQL ISO-8601 timestamps on Python 3.9+ (1–9 fractional digits, Z, ±HH:MM)."""
+    if isinstance(raw, datetime):
+        return raw if raw.tzinfo is not None else raw.replace(tzinfo=timezone.utc)
+    if not isinstance(raw, str):
+        return None
+    m = _ISO_TS_RE.match(raw.strip())
+    if not m:
+        return None
+    year, month, day, hour, minute, second = (int(m.group(i)) for i in range(1, 7))
+    frac = m.group(7)
+    micro = int(frac[:6].ljust(6, "0")) if frac else 0
+    if m.group(8) or m.group(9) is None:
+        tz = timezone.utc
+    else:
+        sign = 1 if m.group(9) == "+" else -1
+        tz_h = int(m.group(10))
+        tz_m = int(m.group(11) or "0")
+        if tz_h > 23 or tz_m > 59:
+            return None
+        tz = timezone(timedelta(hours=sign * tz_h, minutes=sign * tz_m))
+    try:
+        return datetime(year, month, day, hour, minute, second, micro, tzinfo=tz)
+    except ValueError:
+        return None
+
+
+def _request_skip_reason(req: dict, now: datetime) -> str | None:
+    """Return why a queued request must not be typed, or None if it is still valid."""
+    if "requested_at" not in req or req["requested_at"] is None:
+        return None
+    ts = _parse_request_timestamp(req["requested_at"])
+    if ts is None:
+        return "unreadable_timestamp"
+    cutoff = datetime.fromtimestamp(now.timestamp() - REQUEST_EXPIRE_SEC, tz=timezone.utc)
+    return "expired" if ts < cutoff else None
 
 
 def _is_request_expired(req: dict, now: datetime) -> bool:
-    """True when `requested_at` is older than 60 min (same cutoff as `bay2_poll_work`)."""
-    raw = req.get("requested_at")
-    if not raw:
-        return False
-    try:
-        ts = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
-    except (TypeError, ValueError):
-        return False
-    if ts.tzinfo is None:
-        ts = ts.replace(tzinfo=timezone.utc)
-    cutoff = datetime.fromtimestamp(now.timestamp() - REQUEST_EXPIRE_SEC, tz=timezone.utc)
-    return ts < cutoff
+    """True when `requested_at` is older than 60 min or cannot be parsed safely."""
+    return _request_skip_reason(req, now) is not None
 
 
 def set_request_queue(rows: list[dict]) -> int:
@@ -650,7 +683,19 @@ def _take_request(*, now: datetime | None = None) -> dict | None:
     with _req_lock:
         while _req_queue:
             candidate = _req_queue.pop(0)
-            if _is_request_expired(candidate, check_now):
+            reason = _request_skip_reason(candidate, check_now)
+            if reason == "unreadable_timestamp":
+                raw = candidate.get("requested_at")
+                log.warning(
+                    "auto-scan: request %s (#%s) has unreadable requested_at "
+                    "(type=%s, len=%d) — skipped",
+                    candidate.get("id"),
+                    candidate.get("order_number"),
+                    type(raw).__name__,
+                    len(raw) if isinstance(raw, str) else -1,
+                )
+                continue
+            if reason == "expired":
                 log.info(
                     "auto-scan: request %s (#%s) expired in queue — skipped",
                     candidate.get("id"),
