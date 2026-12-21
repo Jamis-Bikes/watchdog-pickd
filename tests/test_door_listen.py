@@ -997,7 +997,7 @@ def test_35_order_requests_full_started_result_cycle_drains_remaining_15(monkeyp
 
     state = _base_state(last_poll_work=100.0, work_poll_pending=False)
     work_listener.notify_event.set()
-    door._run_loop_tick(client, "v1", state, now_mono=110.0)
+    door._run_loop_tick(client, "v1", state, now_mono=110.0, now=now)
 
     # First batch brings 20 rows and keeps the sticky pending flag set.
     assert [r["id"] for r in auto_scanner._req_queue] == list(range(1, 21))
@@ -1005,7 +1005,7 @@ def test_35_order_requests_full_started_result_cycle_drains_remaining_15(monkeyp
 
     # Real scanner cycle finishes all 20 INSIDE the 10 s rate-limit interval (t=119).
     while auto_scanner._req_queue:
-        req = auto_scanner._take_request()
+        req = auto_scanner._take_request(now=now)
         assert req is not None
         auto_scanner._post_request_event(
             {"kind": "started", "id": req["id"], "order_number": req["order_number"]}
@@ -1021,7 +1021,7 @@ def test_35_order_requests_full_started_result_cycle_drains_remaining_15(monkeyp
         auto_scanner._request_done()
 
     # At t=119: events are drained into DB, rate limit defers RPC by 1 s, and pending is KEPT.
-    door._run_loop_tick(client, "v1", state, now_mono=119.0)
+    door._run_loop_tick(client, "v1", state, now_mono=119.0, now=now)
     assert auto_scanner._req_queue == []
     assert state["work_poll_pending"] is True
     assert door._next_wait_delay(state, now_mono=119.0, is_listening=True) == 1.0
@@ -1029,6 +1029,77 @@ def test_35_order_requests_full_started_result_cycle_drains_remaining_15(monkeyp
     assert len(closed) == 20
 
     # At t=120 (NO new notify, NO new events): automatically fetches the remaining 15.
-    door._run_loop_tick(client, "v1", state, now_mono=120.0)
+    door._run_loop_tick(client, "v1", state, now_mono=120.0, now=now)
     assert [r["id"] for r in auto_scanner._req_queue] == list(range(21, 36))
     assert state["work_poll_pending"] is False
+
+
+def test_expired_order_request_discarded_locally_and_rejected_by_opening_update(monkeypatch):
+    from datetime import datetime, timedelta, timezone
+
+    from test_bay2_poll_work import FakeSupabase
+
+    t_1000 = datetime(2026, 12, 14, 15, 0, tzinfo=timezone.utc)
+    t_1004 = t_1000 + timedelta(minutes=4)
+    req_59m = (t_1000 - timedelta(minutes=59)).isoformat()
+
+    client = FakeSupabase(
+        order_requests=[
+            {
+                "id": 1,
+                "order_number": "880001",
+                "status": "queued",
+                "attempts": 0,
+                "started_at": None,
+                "requested_at": req_59m,
+                "purpose": "search",
+            }
+        ],
+        now=t_1000,
+    )
+    monkeypatch.setattr(work_listener, "listening", lambda: True)
+    monkeypatch.setattr(door, "heartbeat", lambda c, v: None)
+    monkeypatch.setattr(door, "recover_stuck", lambda c: 0)
+    monkeypatch.setattr(door, "recover_stuck_requests", lambda c: 0)
+    monkeypatch.setattr(
+        door,
+        "reconcile",
+        lambda c: {"published": 0, "unchanged": 0, "skipped": 0, "failed": 0},
+    )
+
+    state = _base_state(last_poll_work=None)
+    door._run_loop_tick(client, "v1", state, now_mono=100.0, now=t_1000)
+
+    # Queue kept requested_at; < 20 rows cleared work_poll_pending.
+    assert len(auto_scanner._req_queue) == 1
+    assert auto_scanner._req_queue[0]["requested_at"] == req_59m
+    assert state["work_poll_pending"] is False
+
+    # 4 min later (63 min old): scanner discards it without typing or posting events.
+    assert auto_scanner._take_request(now=t_1004) is None
+    assert auto_scanner._req_current is None
+    assert auto_scanner._req_events == []
+    assert auto_scanner._request.is_set() is False
+
+    # Even if a `started` event reached the door at 63 min, the UPDATE filters requested_at.
+    out = door.resolve_order_request(
+        client,
+        {"kind": "started", "id": 1, "order_number": "880001"},
+        now=t_1004,
+    )
+    assert out == "not queued"
+    assert client.tables["as400_order_requests"][0]["status"] == "queued"
+
+    # Mixed queue: skips expired entry and returns the still-valid one.
+    auto_scanner.set_request_queue(
+        [
+            {"id": 1, "order_number": "880001", "requested_at": req_59m},
+            {
+                "id": 2,
+                "order_number": "880002",
+                "requested_at": (t_1004 - timedelta(minutes=5)).isoformat(),
+            },
+        ]
+    )
+    taken = auto_scanner._take_request(now=t_1004)
+    assert taken is not None and taken["id"] == 2
