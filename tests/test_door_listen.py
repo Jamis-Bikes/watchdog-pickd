@@ -897,21 +897,7 @@ def test_offhours_saturated_poll_does_not_block_6am_and_listen_confirm_is_immedi
     assert state_b["listen_drain_immediate"] is False
 
 
-@pytest.mark.parametrize("is_listening", [True, False])
-def test_alternating_subsets_of_35_tied_orders_at_most_one_rpc_per_poll_sec(
-    monkeypatch, is_listening
-):
-    monkeypatch.setattr(work_listener, "listening", lambda: is_listening)
-    monkeypatch.setattr(door, "heartbeat", lambda c, v: None)
-    monkeypatch.setattr(door, "recover_stuck", lambda c: 0)
-    monkeypatch.setattr(door, "drain_order_request_events", lambda c: 0)
-    monkeypatch.setattr(door, "recover_stuck_requests", lambda c: 0)
-    monkeypatch.setattr(
-        door,
-        "reconcile",
-        lambda c: {"published": 0, "unchanged": 0, "skipped": 0, "failed": 0},
-    )
-
+def _make_alternating_35_client():
     batch_a = [_order_req(i) for i in range(1, 21)]
     batch_b = [_order_req(i) for i in range(16, 36)]
 
@@ -926,39 +912,70 @@ def test_alternating_subsets_of_35_tied_orders_at_most_one_rpc_per_poll_sec(
                 {"captures_requested": [], "order_requests_queued": rows, "stock_reread": {}}
             )
 
-    client = _AlternatingSubsetsClient()
+    return _AlternatingSubsetsClient()
+
+
+def test_alternating_subsets_of_35_tied_orders_with_listener_throttled_to_poll_sec(monkeypatch):
+    monkeypatch.setattr(work_listener, "listening", lambda: True)
+    monkeypatch.setattr(door, "heartbeat", lambda c, v: None)
+    monkeypatch.setattr(door, "recover_stuck", lambda c: 0)
+    monkeypatch.setattr(door, "drain_order_request_events", lambda c: 0)
+    monkeypatch.setattr(door, "recover_stuck_requests", lambda c: 0)
+    monkeypatch.setattr(
+        door,
+        "reconcile",
+        lambda c: {"published": 0, "unchanged": 0, "skipped": 0, "failed": 0},
+    )
+
+    client = _make_alternating_35_client()
     state = _base_state(last_heartbeat=100.0, last_reconcile=100.0, last_poll_work=None)
 
-    if is_listening:
+    work_listener.notify_event.set()
+    door._run_loop_tick(client, "v1", state, now_mono=100.0)
+    assert client.rpc_calls == 1
+    assert state["work_poll_pending"] is True
+    assert door._next_wait_delay(state, now_mono=100.0, is_listening=True) == 10.0
+
+    # Rapid notifies inside the 10 s interval do not trigger extra RPCs.
+    for t in (101.0, 105.0):
         work_listener.notify_event.set()
-        door._run_loop_tick(client, "v1", state, now_mono=100.0)
-        assert client.rpc_calls == 1
-        assert state["work_poll_pending"] is True
-        assert door._next_wait_delay(state, now_mono=100.0, is_listening=True) == 10.0
+        door._run_loop_tick(client, "v1", state, now_mono=t)
+    assert client.rpc_calls == 1
 
-        # Rapid notifies inside the 10 s interval do not trigger extra RPCs.
-        for t in (101.0, 105.0):
-            work_listener.notify_event.set()
-            door._run_loop_tick(client, "v1", state, now_mono=t)
-        assert client.rpc_calls == 1
+    door._run_loop_tick(client, "v1", state, now_mono=110.0)
+    assert client.rpc_calls == 2
+    for t in (112.0, 115.0):
+        work_listener.notify_event.set()
+        door._run_loop_tick(client, "v1", state, now_mono=t)
+    assert client.rpc_calls == 2
 
-        door._run_loop_tick(client, "v1", state, now_mono=110.0)
-        assert client.rpc_calls == 2
-        for t in (112.0, 115.0):
-            work_listener.notify_event.set()
-            door._run_loop_tick(client, "v1", state, now_mono=t)
-        assert client.rpc_calls == 2
+    door._run_loop_tick(client, "v1", state, now_mono=120.0)
+    assert client.rpc_calls == 3
+    door._run_loop_tick(client, "v1", state, now_mono=130.0)
+    assert client.rpc_calls == 4
 
-        door._run_loop_tick(client, "v1", state, now_mono=120.0)
-        assert client.rpc_calls == 3
-        door._run_loop_tick(client, "v1", state, now_mono=130.0)
-        assert client.rpc_calls == 4
-    else:
-        # Without listener, exactly 1 RPC per tick (origin/main behavior).
-        for idx, t in enumerate((100.0, 110.0, 120.0, 130.0), start=1):
-            door._run_loop_tick(client, "v1", state, now_mono=t)
-            assert client.rpc_calls == idx
-            assert door._next_wait_delay(state, now_mono=t, is_listening=False) == 10.0
+
+def test_alternating_subsets_of_35_tied_orders_without_listener_runs_one_rpc_per_tick(monkeypatch):
+    monkeypatch.setattr(work_listener, "listening", lambda: False)
+    monkeypatch.setattr(door, "heartbeat", lambda c, v: None)
+    monkeypatch.setattr(door, "recover_stuck", lambda c: 0)
+    monkeypatch.setattr(door, "drain_order_request_events", lambda c: 0)
+    monkeypatch.setattr(door, "recover_stuck_requests", lambda c: 0)
+    monkeypatch.setattr(
+        door,
+        "reconcile",
+        lambda c: {"published": 0, "unchanged": 0, "skipped": 0, "failed": 0},
+    )
+
+    client = _make_alternating_35_client()
+    state = _base_state(last_heartbeat=100.0, last_reconcile=100.0, last_poll_work=None)
+
+    # Without listener (origin/main behavior): no internal drain loop — 1 RPC per tick,
+    # even on an intermediate wakeup, and _next_wait_delay stays poll_sec() (10 s).
+    for idx, t in enumerate((100.0, 105.0, 110.0, 120.0, 130.0), start=1):
+        door._run_loop_tick(client, "v1", state, now_mono=t)
+        assert client.rpc_calls == idx
+        assert door._next_wait_delay(state, now_mono=t, is_listening=False) == 10.0
 
 
 def test_app_shutdown_order_signals_workers_then_listener_then_joins(monkeypatch, caplog):
