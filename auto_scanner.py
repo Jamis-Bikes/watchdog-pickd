@@ -596,6 +596,24 @@ def _another_order_opens(n, err: Exception, driver, capture_fn) -> int | None:
 # ── Peticiones de PickD: la cola y quién la atiende ──────────────────────────
 
 
+REQUEST_EXPIRE_SEC = 3600.0
+
+
+def _is_request_expired(req: dict, now: datetime) -> bool:
+    """True when `requested_at` is older than 60 min (same cutoff as `bay2_poll_work`)."""
+    raw = req.get("requested_at")
+    if not raw:
+        return False
+    try:
+        ts = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        return False
+    if ts.tzinfo is None:
+        ts = ts.replace(tzinfo=timezone.utc)
+    cutoff = datetime.fromtimestamp(now.timestamp() - REQUEST_EXPIRE_SEC, tz=timezone.utc)
+    return ts < cutoff
+
+
 def set_request_queue(rows: list[dict]) -> int:
     """La puerta deja aquí las peticiones `queued` que acaba de leer, en orden.
 
@@ -613,6 +631,7 @@ def set_request_queue(rows: list[dict]) -> int:
                 "order_number": str(r["order_number"]),
                 "attempts": int(r.get("attempts") or 0),
                 "started_at": r.get("started_at"),
+                "requested_at": r.get("requested_at"),
             }
             for r in rows
             if r.get("id") is not None and r["id"] not in held
@@ -624,17 +643,26 @@ def set_request_queue(rows: list[dict]) -> int:
         return len(_req_queue)
 
 
-def _take_request() -> dict | None:
-    """La siguiente petición, que pasa a ser la que se teclea."""
+def _take_request(*, now: datetime | None = None) -> dict | None:
+    """La siguiente petición vigente (< 60 min), que pasa a ser la que se teclea."""
     global _req_current
+    check_now = now or datetime.now(timezone.utc)
     with _req_lock:
-        if not _req_queue:
-            _request.clear()
-            return None
-        _req_current = _req_queue.pop(0)
-        if not _req_queue:
-            _request.clear()
-        return dict(_req_current)
+        while _req_queue:
+            candidate = _req_queue.pop(0)
+            if _is_request_expired(candidate, check_now):
+                log.info(
+                    "auto-scan: request %s (#%s) expired in queue — skipped",
+                    candidate.get("id"),
+                    candidate.get("order_number"),
+                )
+                continue
+            _req_current = candidate
+            if not _req_queue:
+                _request.clear()
+            return dict(_req_current)
+        _request.clear()
+        return None
 
 
 def _post_request_event(event: dict) -> None:
