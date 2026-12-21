@@ -323,18 +323,12 @@ def apply_write(customer_id: str, plan: dict, client=None) -> int:
 
 
 def keep_screen(label: str, classified: str, after: str, raw: str, client=None) -> bool:
-    """Every customer screen is kept, not a sample: they are the evidence for
-    where the CONTACT is, and there are a few hundred at most."""
+    """Keep masked customer screens only in local debug logs (no Supabase write)."""
+    # Sin consumidor: las pantallas de clientes ya no se suben a as400_screens (Disk IO de Supabase, 21 dic 2026).
     if not raw:
         return False
-    try:
-        _client(client).table("as400_screens").insert(
-            {"sku": label, "classified": classified, "after": after, "raw": mask_bank_numbers(raw)}
-        ).execute()
-        return True
-    except Exception as e:  # noqa: BLE001 — looking cannot take the step down
-        log.warning("customer enrich: could not keep the %s screen (%s)", classified, e)
-        return False
+    log.debug("customer enrich %s [%s] (%s): %s", label, classified, after, mask_bank_numbers(raw))
+    return False
 
 
 # ── the step ─────────────────────────────────────────────────────────────────
