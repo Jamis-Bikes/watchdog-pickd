@@ -1,11 +1,10 @@
 """
 Tests for the shared "does this order already exist in PickD?" logic in
-supabase_client: split_order_numbers, the combined-membership fallback in
-find_existing_order, and the batched find_orders_in_pickd. Mocked Supabase.
+supabase_client: split_order_numbers and the combined-membership fallback in
+find_existing_order. Mocked Supabase.
 
-This is plain Python code (not a DB function): both the send pipeline and the
-watcher UI call these helpers, so combined orders ("880106 / 880107") match the
-same way everywhere.
+This is plain Python code (not a DB function), so combined orders
+("880106 / 880107") match the same way as exact ones.
 """
 
 import os
@@ -14,9 +13,9 @@ from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
 
+import supabase_client  # noqa: E402
 from supabase_client import (  # noqa: E402
     find_existing_order,
-    find_orders_in_pickd,
     split_order_numbers,
 )
 
@@ -66,22 +65,5 @@ def test_find_existing_order_rejects_substring_false_positive(mock_client):
     assert find_existing_order("880107") is None
 
 
-@patch("supabase_client.get_client")
-def test_find_orders_in_pickd_exact_and_combined(mock_client):
-    sel = mock_client.return_value.table.return_value.select.return_value
-    sel.gte.return_value.execute.return_value = _R(
-        [
-            {"order_number": "880105", "status": "completed"},
-            {"order_number": "880106 / 880107", "status": "active"},
-            {"order_number": "880108", "status": "cancelled"},  # re-orderable → not counted
-        ]
-    )
-    found = find_orders_in_pickd(["880105", "880107", "880108", "880199"])
-    assert found == {"880105", "880107"}
-
-
-def test_find_orders_in_pickd_empty_input_skips_query():
-    # Must not even build a client for an empty candidate list.
-    with patch("supabase_client.get_client") as mock_client:
-        assert find_orders_in_pickd([]) == set()
-        mock_client.assert_not_called()
+def test_find_orders_in_pickd_is_removed():
+    assert not hasattr(supabase_client, "find_orders_in_pickd")

@@ -239,8 +239,7 @@ def test_read_only_step_keeps_the_screen_and_writes_nothing():
     assert res["action"] == "read"
     assert res["plan"]["phone"] == "(732) 741-2799"
     assert "updates" not in client.store
-    kept = [r["classified"] for r in client.store["as400_screens"]]
-    assert kept == ["customer_entry", "customer_display"]
+    assert "as400_screens" not in client.store
     assert "9981-00" in ce.load_seen()
 
 
@@ -419,12 +418,38 @@ def test_bank_numbers_never_leave_unmasked():
     assert mask_bank_numbers("Account Number: 0006034 00") == "Account Number: 0006034 00"
 
 
-def test_the_kept_screen_is_masked():
+def test_the_kept_screen_is_masked(caplog):
+    import logging
+
     client = _FakeClient([{"enabled": True, "config": {}}])
-    ce.keep_screen(
-        "acct:1-00", "customer_display", "x", "    Bike Buyer:      ACCT 5277  ROUTING 7607", client
-    )
-    assert "5277" not in client.store["as400_screens"][0]["raw"]
+    with caplog.at_level(logging.DEBUG, logger="pickd-customer-enrichment"):
+        ok = ce.keep_screen(
+            "acct:1-00",
+            "customer_display",
+            "x",
+            "    Bike Buyer:      ACCT 5277  ROUTING 7607",
+            client,
+        )
+    assert ok is False
+    assert "as400_screens" not in client.store
+    assert "5277" not in caplog.text
+    assert "****" in caplog.text
+
+
+def test_customer_fail_does_not_insert_as400_screens():
+    from as400_capture import CaptureError
+
+    client = _FakeClient([{"enabled": True, "config": {"write": False}}])
+    row = {"id": "c1", "as400_account": "9981", "phone": None, "email": None}
+
+    def _fail(acct, suffix, driver):
+        err = CaptureError("not found")
+        err.screen = "RAW"
+        raise err
+
+    res = ce.run_customer_step(None, row, capture_fn=_fail, client=client)
+    assert res["action"] == "mismatch"
+    assert "as400_screens" not in client.store
 
 
 def test_contact_goes_to_the_addresses_only_where_empty():

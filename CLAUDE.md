@@ -18,7 +18,7 @@ Daemon de la MacBook de Bay 2 que maneja el AS400 (Mocha TN5250) para PickD: cap
 > y reintenta la captura (`AS400_AUTO_RESTART=1` por defecto; `0` desactiva). Sujeto a una **única regla de inactividad
 > de 60 s** (`AS400_RESTART_IDLE_SEC`, que también gobierna `hard_restart`) y `operator_sentinel.hands_off()`. Si un reinicio
 > falla, aplica espera exponencial creciente (4, 8, 16, 32, 64 min tope; un éxito vuelve la cuenta a 4). Cada intento se
-> registra en `as400_screens` (`classified = 'session_restart'`).
+> registra en el log local como `session_restart` (antes en `as400_screens`; quitado el 21 dic 2026 por Disk IO de Supabase).
 
 > **Una orden que el AS400 no abre se aparta, no reinicia (28 oct 2026, #64).** La 882082 existía
 > pero su búsqueda volvía vacía; el escáner lo leyó como sesión muerta y reinició 69 veces con el

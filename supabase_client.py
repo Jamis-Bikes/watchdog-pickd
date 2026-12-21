@@ -9,7 +9,6 @@ import logging
 import os
 import re
 import threading
-from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 from dotenv import load_dotenv
@@ -157,9 +156,7 @@ def find_existing_order(order_number: str) -> Optional[dict]:
     return None
 
 
-# How far back the batched existence check looks. The scanner only walks recent
-# numbers, so a short window keeps the query tiny (one column, ~100-200 rows).
-PICKD_RECENT_DAYS = int(os.getenv("PICKD_RECENT_DAYS", "14"))
+# find_orders_in_pickd retirada: sin llamadores operativos tras quitar la UI de Bay 2 (Disk IO de Supabase, 21 dic 2026).
 
 
 # Bike catalog cache: the set of normalized bike SKUs changes rarely (new models),
@@ -202,34 +199,6 @@ def get_bike_skus() -> set:
     _bike_skus_cache["at"] = now
     _bike_skus_cache["skus"] = skus
     return skus
-
-
-def find_orders_in_pickd(numbers: list) -> set:
-    """Return the subset of `numbers` that already exist in PickD (one query).
-
-    Pulls only order_number+status for recent picking_lists and matches each
-    candidate exactly OR as a member of a combined order — the same membership
-    rule as find_existing_order, so the send pipeline and the watcher UI agree
-    on what "already in PickD" means. Cancelled orders don't count (a cancelled
-    order is re-orderable, so its number stays a valid candidate).
-    """
-    wanted = {str(n) for n in numbers if n}
-    if not wanted:
-        return set()
-    client = get_client()
-    cutoff = (datetime.now(timezone.utc) - timedelta(days=PICKD_RECENT_DAYS)).isoformat()
-    result = (
-        client.table("picking_lists")
-        .select("order_number, status")
-        .gte("created_at", cutoff)
-        .execute()
-    )
-    present = set()
-    for row in result.data or []:
-        if row.get("status") == "cancelled":
-            continue
-        present.update(split_order_numbers(row.get("order_number")))
-    return wanted & present
 
 
 def source_for(file_name: str) -> str:

@@ -4,7 +4,6 @@ Rafael, 11 oct 2026.
 """
 
 import time
-from unittest.mock import MagicMock
 
 import pytest
 
@@ -270,45 +269,39 @@ def test_hard_restart_uses_unified_60s_rule(monkeypatch):
         operator_sentinel._reset_for_tests()
 
 
-# ── Registration in as400_screens ─────────────────────────────────────────────
+# ── Registration of session_restart (local log only) ──────────────────────────
 
 
-def test_keep_restart_screen_records_row():
-    recorded = []
+def test_keep_restart_screen_logs_locally_without_touching_supabase(caplog):
+    import logging
 
-    class FakeClient:
+    class SpyClient:
         def table(self, name):
-            assert name == "as400_screens"
-            return self
+            raise AssertionError(f"unexpected Supabase call to {name}")
 
-        def insert(self, row):
-            recorded.append(row)
-            return self
-
-        def execute(self):
-            return MagicMock(data=[])
-
-    ok = keep_restart_screen(
-        label="880112",
-        after="ok",
-        raw="DEAD SCREEN TEXT",
-        client=FakeClient(),
-    )
-    assert ok is True
-    assert len(recorded) == 1
-    row = recorded[0]
-    assert row["sku"] == "880112"
-    assert row["classified"] == "session_restart"
-    assert row["after"] == "ok"
-    assert row["raw"] == "DEAD SCREEN TEXT"
+    with caplog.at_level(logging.INFO, logger="pickd-as400"):
+        ok = keep_restart_screen(
+            label="880112",
+            after="ok",
+            raw="DEAD SCREEN TEXT",
+            client=SpyClient(),
+        )
+    assert ok is False
+    assert "session_restart" in caplog.text
+    assert "880112" in caplog.text
+    assert "ok" in caplog.text
+    assert "DEAD SCREEN TEXT" in caplog.text
 
 
 def test_keep_restart_screen_swallows_db_errors():
+    calls = []
+
     class FailingClient:
         def table(self, name):
+            calls.append(name)
             raise RuntimeError("Database connection timed out")
 
-    # A failure to write to the database must never raise or abort
+    # Never touches Supabase or raises
     ok = keep_restart_screen(
         label="880112",
         after="fail: error",
@@ -316,6 +309,7 @@ def test_keep_restart_screen_swallows_db_errors():
         client=FailingClient(),
     )
     assert ok is False
+    assert calls == []
 
 
 def test_step_continues_if_screen_registration_fails(monkeypatch):
