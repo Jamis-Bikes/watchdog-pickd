@@ -41,8 +41,10 @@ Daemon de la MacBook de Bay 2 que maneja el AS400 (Mocha TN5250) para PickD: cap
 > (3) sin orden conocida con la que probar nunca se reinicia (barrido → `not_found`, petición →
 > `retry`/`incomplete` hasta fallar al 3er intento);
 > (4) si la prueba falla de verdad, el reinicio se decide con la última pantalla vista en la
-> prueba (respetando `blocks_restart` y `OPERATOR_SCREENS`) y con tope de 1 reinicio por número
-> cada 20 min (`SCAN_INVALID_RESTART_COOLDOWN_SEC`), aunque el reinicio anterior saliera bien.
+> prueba (respetando `blocks_restart` y `OPERATOR_SCREENS`) y con tope de 1 intento de reinicio por
+> número cada 20 min (`SCAN_INVALID_RESTART_COOLDOWN_SEC`), salga bien o mal; si un freno o el
+> enfriamiento bloquean el reinicio (o éste falla), devuelve `incomplete` (o `retry`/`incomplete` en
+> petición) para no disparar `_recover_unavailable` ni `bootstrap_session`.
 
 > **Una orden pedida desde la búsqueda de PickD se teclea antes que el barrido, sin mover el
 > cursor (5 nov 2026, PR 2 de `docs/prds/ask-as400-from-search.md` en pickd-docs).** El board deja una

@@ -473,9 +473,7 @@ def test_sweep_caches_proven_alive_session_across_subsequent_steps(monkeypatch):
     """Hallazgo 4 (1ra) y 3 (2da revisión de Codex): a ritmo normal de 1201 s,
     una sesión sana prueba #882579 como mucho una vez por hora."""
     _seed_known("882579")
-    assert auto_scanner.SESSION_PROVEN_ALIVE_SEC == max(
-        auto_scanner.NOT_FOUND_WAIT_SEC * 3, 3600.0
-    )
+    assert auto_scanner.SESSION_PROVEN_ALIVE_SEC == max(auto_scanner.NOT_FOUND_WAIT_SEC * 3, 3600.0)
     clock = {"now": 0.0}
     monkeypatch.setattr(auto_scanner.time, "monotonic", lambda: clock["now"])
     asked = []
@@ -791,3 +789,80 @@ def test_sweep_caps_invalid_restarts_to_one_per_number_per_20_min(monkeypatch):
     clock["now"] += 601.0
     assert _step(cap, restarts) == {"action": "incomplete", "number": "882580"}
     assert len(restarts) == 2
+
+
+def test_failed_invalid_restart_still_enforces_20_min_cooldown(monkeypatch):
+    """Hallazgo 4 (2da revisión de Codex): un reinicio fallido también cuenta
+    en el límite de 1 por número cada 20 min, aunque ya venza el backoff de 4 min."""
+    _seed_known("882579")
+    mono = {"now": 5000.0}
+    wall = {"now": 100000.0}
+    monkeypatch.setattr(auto_scanner.time, "monotonic", lambda: mono["now"])
+    monkeypatch.setattr(as400_capture.time, "time", lambda: wall["now"])
+    attempts = []
+
+    def cap(n, drv):
+        if n == "882580":
+            raise OrderNotFound("Invalid Order Number", screen=INVALID_ORDER_SCREEN)
+        raise AS400SessionClosed("still frozen", screen=INVALID_ORDER_SCREEN)
+
+    def failing_restart(drv, dead_screen=None):
+        attempts.append(dead_screen)
+        raise RuntimeError("Cmd+N failed")
+
+    # 1er not_found: no prueba ni intenta reiniciar.
+    assert auto_scanner.run_scan_step(
+        RestartableDriver(),
+        start=880112,
+        capture_fn=cap,
+        preview_fn=_preview,
+        restart_fn=failing_restart,
+    ) == {"action": "not_found", "number": "882580"}
+    assert len(attempts) == 0
+
+    # 2do not_found: intenta reiniciar y falla (1 intento registrado).
+    assert auto_scanner.run_scan_step(
+        RestartableDriver(),
+        start=880112,
+        capture_fn=cap,
+        preview_fn=_preview,
+        restart_fn=failing_restart,
+    ) == {"action": "incomplete", "number": "882580"}
+    assert len(attempts) == 1
+    assert as400_capture.is_restart_backing_off() is True
+
+    # +241 s: vence el backoff exponencial de 4 min, pero sigue vigente el tope de 20 min.
+    mono["now"] += 241.0
+    wall["now"] += 241.0
+    assert as400_capture.is_restart_backing_off() is False
+    assert auto_scanner.run_scan_step(
+        RestartableDriver(),
+        start=880112,
+        capture_fn=cap,
+        preview_fn=_preview,
+        restart_fn=failing_restart,
+    ) == {"action": "incomplete", "number": "882580"}
+    assert len(attempts) == 1
+
+    r_req = auto_scanner.serve_request(
+        {"id": 11, "order_number": "882580", "attempts": 0},
+        RestartableDriver(),
+        capture_fn=cap,
+        preview_fn=_preview,
+        restart_fn=failing_restart,
+    )
+    assert r_req["request"] == "retry"
+    assert r_req["action"] == "incomplete"
+    assert len(attempts) == 1
+
+    # Pasados los 20 min desde t=5000, se permite el segundo intento.
+    mono["now"] = 6201.0
+    wall["now"] += 960.0
+    assert auto_scanner.run_scan_step(
+        RestartableDriver(),
+        start=880112,
+        capture_fn=cap,
+        preview_fn=_preview,
+        restart_fn=failing_restart,
+    ) == {"action": "incomplete", "number": "882580"}
+    assert len(attempts) == 2
