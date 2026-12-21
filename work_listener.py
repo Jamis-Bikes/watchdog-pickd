@@ -205,6 +205,7 @@ class WorkListener:
         wait_fn: Callable[[float], object] | None = None,
         on_wake: Callable[[], None] | None = None,
         notify_event: threading.Event | None = None,
+        listen_confirmed_event: threading.Event | None = None,
         notify_timeout_sec: float = NOTIFY_TIMEOUT_SEC,
         ping_interval_sec: float | None = None,
         backoff_reset_sec: float = BACKOFF_RESET_SEC,
@@ -220,6 +221,9 @@ class WorkListener:
         self._wait_fn = wait_fn or self._stop.wait
         self._on_wake = on_wake
         self.notify_event = notify_event if notify_event is not None else threading.Event()
+        self.listen_confirmed_event = (
+            listen_confirmed_event if listen_confirmed_event is not None else threading.Event()
+        )
         self._notify_lock = threading.Lock()
         self._listening = threading.Event()
         self._notify_timeout_sec = notify_timeout_sec
@@ -243,6 +247,16 @@ class WorkListener:
             self.notify_event.clear()
             return True
 
+    def has_listen_confirmed(self) -> bool:
+        return self.listen_confirmed_event.is_set()
+
+    def consume_listen_confirmed(self) -> bool:
+        with self._notify_lock:
+            if not self.listen_confirmed_event.is_set():
+                return False
+            self.listen_confirmed_event.clear()
+            return True
+
     def stop(self) -> None:
         self._stop.set()
 
@@ -258,6 +272,12 @@ class WorkListener:
     def _signal_notify(self) -> None:
         with self._notify_lock:
             self.notify_event.set()
+        self._wake()
+
+    def _signal_listen_confirmed(self) -> None:
+        with self._notify_lock:
+            self.notify_event.set()
+            self.listen_confirmed_event.set()
         self._wake()
 
     def _set_listening(self, active: bool, *, wake_on_drop: bool) -> None:
@@ -299,7 +319,7 @@ class WorkListener:
                 self._set_listening(True, wake_on_drop=False)
                 log.info("work_listener: listening on %s", CHANNEL)
                 # LISTEN is confirmed: wake the door once to drain anything missed.
-                self._signal_notify()
+                self._signal_listen_confirmed()
                 last_ping = connected_at
                 ping_interval = (
                     self._ping_interval_sec if self._ping_interval_sec is not None else ping_sec()
@@ -371,6 +391,7 @@ class WorkListener:
 # ── module-level singleton used by door.py ───────────────────────────────────
 
 notify_event = threading.Event()
+listen_confirmed_event = threading.Event()
 _listener: WorkListener | None = None
 _thread: threading.Thread | None = None
 _logged_disabled: str | None = None
@@ -399,6 +420,24 @@ def consume_notify() -> bool:
         if not notify_event.is_set():
             return False
         notify_event.clear()
+        return True
+
+
+def has_listen_confirmed() -> bool:
+    listener = _listener
+    return (
+        listener.has_listen_confirmed() if listener is not None else listen_confirmed_event.is_set()
+    )
+
+
+def consume_listen_confirmed() -> bool:
+    listener = _listener
+    if listener is not None:
+        return listener.consume_listen_confirmed()
+    with _state_lock:
+        if not listen_confirmed_event.is_set():
+            return False
+        listen_confirmed_event.clear()
         return True
 
 
@@ -453,6 +492,7 @@ def start_listener(*, on_wake: Callable[[], None] | None = None) -> bool:
             cert_path=cert,
             on_wake=on_wake,
             notify_event=notify_event,
+            listen_confirmed_event=listen_confirmed_event,
         )
         _thread = threading.Thread(target=_listener.run, daemon=True, name="work-listener")
         _thread.start()
@@ -492,6 +532,7 @@ def _reset_for_tests() -> None:
     stop_listener(timeout=2.0)
     with _state_lock:
         notify_event.clear()
+        listen_confirmed_event.clear()
         _listener = None
         _thread = None
         _logged_disabled = None
