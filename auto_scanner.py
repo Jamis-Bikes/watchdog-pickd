@@ -400,11 +400,18 @@ SESSION_PROVEN_ALIVE_SEC = float(
     os.getenv("SCAN_SESSION_PROVEN_ALIVE_SEC", str(NOT_FOUND_WAIT_SEC))
 )
 
+# Tope de reinicios disparados por un Invalid sin confirmar: como mucho uno por
+# número cada 20 min, aunque el reinicio anterior saliera bien (el backoff se
+# borra con un éxito).
+INVALID_RESTART_COOLDOWN_SEC = float(os.getenv("SCAN_INVALID_RESTART_COOLDOWN_SEC", "1200"))
+
 # Último número que el barrido vio como not_found, atado al archivo de cursor
 # (así dos tmp_path distintos en tests no se mezclan y en Bay 2 es una sola ruta).
 _last_not_found: tuple[str, str] | None = None
 # (cursor_path, monotonic_ts, known_order_number)
 _session_alive: tuple[str, float, int] | None = None
+# {(cursor_path, order_number): monotonic_ts del último reinicio por Invalid}
+_invalid_restarts: dict[tuple[str, str], float] = {}
 
 
 def _not_found_key(n) -> tuple[str, str]:
@@ -448,9 +455,22 @@ def _clear_session_alive() -> None:
     _session_alive = None
 
 
+def _invalid_restart_remaining(n, now: float | None = None) -> float:
+    ts = _invalid_restarts.get(_not_found_key(n))
+    if ts is None:
+        return 0.0
+    cur = time.monotonic() if now is None else now
+    return max(0.0, INVALID_RESTART_COOLDOWN_SEC - (cur - ts))
+
+
+def _record_invalid_restart(n, now: float | None = None) -> None:
+    _invalid_restarts[_not_found_key(n)] = time.monotonic() if now is None else now
+
+
 def _reset_not_found_for_tests() -> None:
     _clear_not_found()
     _clear_session_alive()
+    _invalid_restarts.clear()
 
 
 def _restart_dead_session(label, driver, dead_screen, restart_fn, reason) -> bool:
@@ -458,6 +478,14 @@ def _restart_dead_session(label, driver, dead_screen, restart_fn, reason) -> boo
 
     Devuelve True si el reinicio tuvo éxito, False si se omitió o falló."""
     _clear_session_alive()
+    screen_state = classify_screen(dead_screen) if dead_screen else None
+    if (
+        screen_state in OPERATOR_SCREENS
+        and not ignoring_operator()
+        and operator_idle_seconds() < operator_hold_sec(screen_state)
+    ):
+        log.info("auto-scan: somebody is on %s — skipping Cmd+N for #%s", screen_state, label)
+        return False
     can_restart = (
         driver is not None
         and hasattr(driver, "new_window")
@@ -576,6 +604,7 @@ def run_scan_step(
 
     session_err = None
     dead_screen = None
+    from_invalid_probe = False
     try:
         text = capture_fn(str(n), driver)
     except OrderVoidSkip:
@@ -612,19 +641,28 @@ def run_scan_step(
             known,
             probe_err,
         )
-        # Segundo not_found y la última orden conocida tampoco abre: sesión caída, sin aparcar.
-        session_err = e
-        dead_screen = getattr(e, "screen", None)
+        # Se decide el reinicio con la última pantalla vista durante la prueba,
+        # no con el Invalid original (p. ej. Sign On o pantalla de cliente).
+        session_err = probe_err or e
+        dead_screen = getattr(probe_err, "screen", None)
+        from_invalid_probe = True
     except AS400ManualLoginRequired:
         _clear_session_alive()
         return {"action": "unavailable", "number": str(n)}
     except (AS400Disconnected, AS400SessionClosed) as e:
         _clear_session_alive()
         dead_screen = getattr(e, "screen", None)
-        parked = _park_if_session_fine(n, e, driver, capture_fn, start=start)
-        if parked is not None:
-            _clear_not_found()
-            return parked
+        if isinstance(e, AS400SessionClosed) and is_empty_order_search_screen(dead_screen or ""):
+            status, known, probe_err = _probe_known_order(n, driver, capture_fn, start=start)
+            if status == "alive":
+                _note_session_alive(known)
+                _clear_not_found()
+                return _park_order(n, known)
+            if status == "failed":
+                log.info(
+                    "auto-scan: #%s did not open and neither did #%s (%s)", n, known, probe_err
+                )
+                dead_screen = getattr(probe_err, "screen", None) or dead_screen
         session_err = e
     except CaptureError:
         # Partial / stalled capture (no END OF ORDER) — retry the same number later.
@@ -632,8 +670,20 @@ def run_scan_step(
     else:
         return _finish_scan_capture(n, text, preview_fn)
 
+    if from_invalid_probe:
+        rem = _invalid_restart_remaining(n)
+        if rem > 0:
+            log.info(
+                "auto-scan: invalid restart cooldown active (%.0fs remaining) — "
+                "skipping Cmd+N for #%s",
+                rem,
+                n,
+            )
+            return {"action": "unavailable", "number": str(n)}
     if not _restart_dead_session(n, driver, dead_screen, restart_fn, session_err):
         return {"action": "unavailable", "number": str(n)}
+    if from_invalid_probe:
+        _record_invalid_restart(n)
 
     try:
         text = capture_fn(str(n), driver)
@@ -686,6 +736,19 @@ def run_scan_step(
     return _finish_scan_capture(n, text, preview_fn)
 
 
+def _park_order(n: int, known: int) -> dict:
+    entry = scanned_store.park(n)
+    log.warning(
+        "auto-scan: #%s does not open in the AS400 but #%s does — parked it and moving on "
+        "(retry every %.0f min, attempt %d)",
+        n,
+        known,
+        PARKED_REVISIT_SEC / 60,
+        entry["tries"],
+    )
+    return {"action": "parked", "number": str(n)}
+
+
 def _park_if_session_fine(
     n: int,
     err: Exception,
@@ -714,16 +777,7 @@ def _park_if_session_fine(
     known = _another_order_opens(n, err, driver, capture_fn, start=start)
     if known is None:
         return None
-    entry = scanned_store.park(n)
-    log.warning(
-        "auto-scan: #%s does not open in the AS400 but #%s does — parked it and moving on "
-        "(retry every %.0f min, attempt %d)",
-        n,
-        known,
-        PARKED_REVISIT_SEC / 60,
-        entry["tries"],
-    )
-    return {"action": "parked", "number": str(n)}
+    return _park_order(n, known)
 
 
 def _probe_known_order(
@@ -1014,16 +1068,37 @@ def serve_request(
                 known,
                 probe_err,
             )
-            # La prueba falló de verdad: reiniciamos aquí porque bootstrap_session
-            # ve Order Inquiry como lista y no reinicia.
-            _restart_dead_session(number, driver, getattr(e, "screen", None), restart_fn, probe_err)
+            # La prueba falló de verdad: decidimos el reinicio con la pantalla
+            # de la prueba (nunca el Invalid original) y respetamos el tope por
+            # número (1 cada 20 min).
+            probe_screen = getattr(probe_err, "screen", None)
+            rem = _invalid_restart_remaining(number)
+            if rem > 0:
+                log.info(
+                    "auto-scan: invalid restart cooldown active (%.0fs remaining) — "
+                    "skipping Cmd+N for #%s",
+                    rem,
+                    number,
+                )
+            elif _restart_dead_session(number, driver, probe_screen, restart_fn, probe_err):
+                _record_invalid_restart(number)
             return result("retry", "unavailable", f"session: {e}"[:300])
         except AS400SessionClosed as e:
             _clear_session_alive()
             dead_screen = getattr(e, "screen", None)
-            known = _another_order_opens(number, e, driver, capture_fn)
-            if known is not None:
-                return result("wont_open", "request_closed", f"#{known} opens")
+            if is_empty_order_search_screen(dead_screen or ""):
+                status, known, probe_err = _probe_known_order(number, driver, capture_fn)
+                if status == "alive":
+                    _note_session_alive(known)
+                    return result("wont_open", "request_closed", f"#{known} opens")
+                if status == "failed":
+                    log.info(
+                        "auto-scan: #%s did not open and neither did #%s (%s)",
+                        number,
+                        known,
+                        probe_err,
+                    )
+                    dead_screen = getattr(probe_err, "screen", None) or dead_screen
             # Ni ésta ni la última: es la sesión. Reiniciamos aquí directamente
             # (bootstrap_session no reinicia una pantalla congelada de Order Inquiry)
             # y la petición vuelve a la cola.

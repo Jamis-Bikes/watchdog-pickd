@@ -451,9 +451,17 @@ class OrderNotFound(CaptureError):
 class AS400Disconnected(CaptureError):
     """The emulator isn't connected to the host (server down / session ended)."""
 
+    def __init__(self, message: str = "", screen: str | None = None):
+        super().__init__(message)
+        self.screen = screen
+
 
 class AS400ManualLoginRequired(CaptureError):
     """The screen is unrecognized or not logged in — a human must log in first."""
+
+    def __init__(self, message: str = "", screen: str | None = None):
+        super().__init__(message)
+        self.screen = screen
 
 
 class AS400SessionClosed(CaptureError):
@@ -1994,12 +2002,14 @@ def capture_order(
     state = classify_screen(screen)
     if state == STATE_DISCONNECTED:
         raise AS400Disconnected(
-            "The AS400 isn't connected. Log in manually in Mocha, then try again."
+            "The AS400 isn't connected. Log in manually in Mocha, then try again.",
+            screen=screen,
         )
     if state not in _READY_STATES:
         raise AS400ManualLoginRequired(
             "The AS400 isn't on the order-search screen (not logged in or an "
-            "unknown view). Log in manually, then try again."
+            "unknown view). Log in manually, then try again.",
+            screen=screen,
         )
 
     if reuse_header is None:
@@ -2082,7 +2092,10 @@ def capture_order(
     if not _looks_like_order_screen(header):
         st = classify_screen(header)
         if st == STATE_DISCONNECTED:
-            raise AS400Disconnected(f"The AS400 disconnected while entering order {order_number}.")
+            raise AS400Disconnected(
+                f"The AS400 disconnected while entering order {order_number}.",
+                screen=header,
+            )
         if st == STATE_LOGIN:
             raise AS400SessionClosed(
                 f"The AS400 session closed (Sign On screen) while entering order {order_number}.",
