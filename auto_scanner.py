@@ -692,7 +692,7 @@ def run_scan_step(
         _clear_not_found()
         log.info("auto-scan: #%s routed to AS400 message screen (VOID) — skipped past it", n)
         return {"action": "empty_skipped", "number": str(n)}
-    except OrderNotFound as e2:
+    except OrderNotFound:
         if not _had_prior_not_found(n):
             _remember_not_found(n)
             return {"action": "not_found", "number": str(n)}
