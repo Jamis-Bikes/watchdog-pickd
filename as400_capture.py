@@ -1376,29 +1376,20 @@ def keep_restart_screen(
     raw: str | None = None,
     client=None,
 ) -> bool:
-    """Record an AS400 session restart attempt in as400_screens.
+    """Record an AS400 session restart attempt locally (no Supabase write).
 
-    Classified is always 'session_restart'.
-    Never raises an exception — a database failure cannot take the watcher down.
-    Rafael, 11 oct 2026.
+    Returns False because nothing is uploaded to `as400_screens` anymore.
+    Never raises an exception — recording cannot take the watcher down.
     """
-    try:
-        if client is None:
-            from supabase_client import get_client
-
-            client = get_client()
-        client.table("as400_screens").insert(
-            {
-                "sku": str(label or "session"),
-                "classified": "session_restart",
-                "after": str(after or ""),
-                "raw": str(raw or ""),
-            }
-        ).execute()
-        return True
-    except Exception as e:  # noqa: BLE001 — recording cannot break the step
-        log.warning("could not record session_restart in as400_screens (%s)", e)
-        return False
+    # Sin consumidor: session_restart ya no se inserta en as400_screens (Disk IO de Supabase, 21 dic 2026).
+    snippet = " ".join(str(raw or "").split())[:200]
+    log.info(
+        "session_restart [%s] after=%s raw=%r",
+        str(label or "session"),
+        str(after or ""),
+        snippet,
+    )
+    return False
 
 
 def hard_restart_enabled() -> bool:
