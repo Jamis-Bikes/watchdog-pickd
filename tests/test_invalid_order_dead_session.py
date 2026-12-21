@@ -1123,3 +1123,113 @@ def test_serve_request_empty_search_matches_main_without_direct_restart(monkeypa
     assert r == {"action": "unavailable", "number": "882580", "request": "retry"}
     assert restarts == []
     assert "f5" in drv.keys
+
+
+def test_loop_post_invalid_restart_sign_on_does_not_call_bootstrap_or_run_login(monkeypatch):
+    """Hallazgo 3 (4ta revisión de Codex): si el reintento tras un reinicio nacido
+    de un Invalid falla con Sign On (antes de entrar, al teclear o tras F5), pasa
+    por _after_invalid_failure(..., allow_restart=False) sin llamar a
+    _recover_unavailable/bootstrap_session/run_login y reporta err/login."""
+    _seed_known("882579")
+    monkeypatch.setenv("AS400_SESSION_KEEPER", "1")
+    monkeypatch.setenv("AS400_RETAKE_WAIT_SEC", "180")
+    monkeypatch.setenv("AS400_PAGE_WAIT", "0")
+    monkeypatch.setenv("AS400_POLL_INTERVAL", "0")
+    monkeypatch.setenv("AS400_REFRESH_TIMEOUT", "0")
+    monkeypatch.setattr(auto_scanner, "SCAN_INITIAL_DELAY_SEC", 0.0)
+    monkeypatch.setattr(auto_scanner, "as400_capture_mark_automated", lambda: None)
+    monkeypatch.setattr(auto_scanner, "operator_idle_seconds", lambda: 120.0)
+    monkeypatch.setattr(auto_scanner, "ignoring_operator", lambda: False)
+    monkeypatch.setattr(auto_scanner, "_paced", lambda action, wait, gap_spent=0.0: wait)
+
+    forbidden = []
+
+    def forbid(name):
+        def _fn(*a, **kw):
+            forbidden.append(name)
+            raise AssertionError(f"unexpected call to {name}")
+
+        return _fn
+
+    monkeypatch.setattr(auto_scanner, "_recover_unavailable", forbid("_recover_unavailable"))
+    monkeypatch.setattr(as400_capture, "bootstrap_session", forbid("bootstrap_session"))
+    monkeypatch.setattr(as400_capture, "run_login", forbid("run_login"))
+
+    scenarios = [
+        # 1) Pre-check del reintento ve Sign On (AS400ManualLoginRequired).
+        (
+            "precheck_sign_on",
+            [
+                EMPTY_SEARCH,
+                INVALID_ORDER_SCREEN,
+                EMPTY_SEARCH,
+                INVALID_ORDER_SCREEN,
+                INVALID_ORDER_SCREEN,  # relectura en _after_invalid_failure
+                SIGN_ON_SCREEN,
+            ],
+            False,
+        ),
+        # 2) Tras teclear #882580 en el reintento aparece Sign On (AS400SessionClosed).
+        (
+            "after_type_sign_on",
+            [
+                EMPTY_SEARCH,
+                INVALID_ORDER_SCREEN,
+                EMPTY_SEARCH,
+                INVALID_ORDER_SCREEN,
+                INVALID_ORDER_SCREEN,  # relectura en _after_invalid_failure
+                EMPTY_SEARCH,
+                SIGN_ON_SCREEN,
+            ],
+            False,
+        ),
+        # 3) Tras F5 en el reintento aparece Sign On (CaptureError sin .screen).
+        (
+            "after_f5_sign_on",
+            [
+                EMPTY_SEARCH,
+                INVALID_ORDER_SCREEN,
+                EMPTY_SEARCH,
+                INVALID_ORDER_SCREEN,
+                INVALID_ORDER_SCREEN,  # relectura en _after_invalid_failure
+                EMPTY_SEARCH,
+                HEADER_882580,
+                SIGN_ON_SCREEN,
+            ],
+            True,
+        ),
+    ]
+
+    for name, screens, expects_f5 in scenarios:
+        auto_scanner._reset_not_found_for_tests()
+        auto_scanner._as400_health.update({"at": 0.0, "ok": None, "parked": None})
+        auto_scanner._remember_not_found("882580")
+        session_keeper.back()
+        restarts = []
+
+        monkeypatch.setattr(
+            as400_capture,
+            "restart_as400_session",
+            lambda d, dead_screen=None, _r=restarts: _r.append(dead_screen),
+        )
+        drv = FakeCaptureDriver(screens)
+        monkeypatch.setattr(auto_scanner, "MochaDriver", lambda _d=drv: _d)
+        waits = []
+
+        def stop_on_second_wait(seconds, *, wake_on_request=True, _w=waits):
+            _w.append((seconds, wake_on_request))
+            if len(_w) >= 2:
+                auto_scanner._stop.set()
+
+        monkeypatch.setattr(auto_scanner, "_interruptible_wait", stop_on_second_wait)
+        auto_scanner._stop.clear()
+        auto_scanner._loop()
+        auto_scanner._stop.clear()
+
+        assert len(waits) == 2, name
+        assert waits[1] == (auto_scanner.INCOMPLETE_RETRY_SEC, False), name
+        assert len(restarts) == 1, name
+        assert forbidden == [], name
+        assert ("f5" in drv.keys) is expects_f5, name
+        assert auto_scanner.as400_health()["state"] == "err", name
+        assert auto_scanner.as400_health()["parked"] == "login", name
