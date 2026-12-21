@@ -108,9 +108,9 @@ def poll_sec(now: datetime | None = None) -> float:
     return ny_poll_interval(_day_poll_sec(), _offhours_poll_sec(), now=now)
 
 
-def listen_safety_sec() -> float:
+def listen_safety_sec(now: datetime | None = None) -> float:
     """Max time between `bay2_poll_work` calls while LISTEN `bay2_work` is active."""
-    return max(10.0, float(os.getenv("AS400_DOOR_LISTEN_SAFETY_SEC", "300")))
+    return max(poll_sec(now), float(os.getenv("AS400_DOOR_LISTEN_SAFETY_SEC", "300")))
 
 
 POLL_WORK_LIMIT = 20
@@ -954,7 +954,9 @@ def _run_order_requests_step(state: dict, fn) -> bool:
         return False
 
 
-def _poll_once(client, state: dict, *, req_ok: bool, is_listening: bool) -> bool:
+def _poll_once(
+    client, state: dict, *, req_ok: bool, is_listening: bool, now: datetime | None = None
+) -> bool:
     """Call `bay2_poll_work` once and hand its rows to captures/requests/stock_reread.
 
     Returns True when either list hit `LIMIT 20` (so `work_poll_pending` stays set
@@ -984,7 +986,7 @@ def _poll_once(client, state: dict, *, req_ok: bool, is_listening: bool) -> bool
     if "stock_reread" in work:
         stock_reread.seed_flag(
             work.get("stock_reread"),
-            ttl_sec=listen_safety_sec() if is_listening else None,
+            ttl_sec=listen_safety_sec(now) if is_listening else None,
         )
     captures = work.get("captures_requested") or []
     queued = work.get("order_requests_queued") or []
@@ -1045,7 +1047,7 @@ def _next_wait_delay(
             # Evaluate poll_sec(now) live so an off-hours interval never carries past 06:00 NY.
             remaining.append(max(0.0, poll_sec(now) - (now_mono - last_poll)))
         intervals = (
-            ("last_poll_work", listen_safety_sec()),
+            ("last_poll_work", listen_safety_sec(now)),
             ("last_heartbeat", heartbeat_sec(now)),
             ("last_reconcile", reconcile_sec(now)),
         )
@@ -1125,7 +1127,7 @@ def _run_loop_tick(
     is_listening = work_listener.listening()
     listen_confirmed = work_listener.consume_listen_confirmed()
     notified = work_listener.consume_notify()
-    safety_due = _due(state.get("last_poll_work"), tick_mono, listen_safety_sec(), slack=0.5)
+    safety_due = _due(state.get("last_poll_work"), tick_mono, listen_safety_sec(now), slack=0.5)
 
     # Single sticky flag: stays set until a successful RPC returns < 20 on both lists.
     if listen_confirmed:
@@ -1154,7 +1156,7 @@ def _run_loop_tick(
         # Leave work_poll_pending set if _poll_once raises so we retry after backoff.
         state["work_poll_pending"] = True
         try:
-            saturated = _poll_once(client, state, req_ok=req_ok, is_listening=is_listening)
+            saturated = _poll_once(client, state, req_ok=req_ok, is_listening=is_listening, now=now)
         except Exception:
             fails = int(state.get("poll_work_failures") or 0) + 1
             state["poll_work_failures"] = fails
