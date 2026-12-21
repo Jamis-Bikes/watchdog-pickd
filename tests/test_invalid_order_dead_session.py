@@ -626,7 +626,7 @@ def test_sweep_and_request_respect_blocks_restart_from_probe_sign_on(monkeypatch
         preview_fn=_preview,
         restart_fn=lambda d, dead_screen=None: restarts.append(dead_screen),
     )
-    assert r2 == {"action": "unavailable", "number": "882580"}
+    assert r2 == {"action": "incomplete", "number": "882580"}
     assert restarts == []
 
     # Igual en serve_request.
@@ -640,8 +640,91 @@ def test_sweep_and_request_respect_blocks_restart_from_probe_sign_on(monkeypatch
         restart_fn=lambda d, dead_screen=None: restarts.append(dead_screen),
     )
     assert r_req["request"] == "retry"
-    assert r_req["action"] == "unavailable"
+    assert r_req["action"] == "incomplete"
     assert restarts == []
+
+
+def test_loop_does_not_call_bootstrap_or_run_login_when_probe_blocked_by_grace(monkeypatch):
+    """Hallazgo 2 (2da revisión de Codex): el siguiente paso de _loop no llama a
+    _recover_unavailable, bootstrap_session ni run_login cuando blocks_restart o
+    el enfriamiento frenan el reinicio."""
+    _seed_known("882579")
+    monkeypatch.setenv("AS400_SESSION_KEEPER", "1")
+    monkeypatch.setenv("AS400_RETAKE_WAIT_SEC", "180")
+    monkeypatch.setattr(auto_scanner, "SCAN_INITIAL_DELAY_SEC", 0.0)
+    monkeypatch.setattr(auto_scanner, "as400_capture_mark_automated", lambda: None)
+    monkeypatch.setattr(auto_scanner, "operator_idle_seconds", lambda: 120.0)
+    monkeypatch.setattr(auto_scanner, "_paced", lambda action, wait, gap_spent=0.0: wait)
+    monkeypatch.setattr(auto_scanner, "note_as400", lambda *a, **kw: None)
+
+    forbidden = []
+
+    def forbid(name):
+        def _fn(*a, **kw):
+            forbidden.append(name)
+            raise AssertionError(f"unexpected call to {name}")
+
+        return _fn
+
+    monkeypatch.setattr(auto_scanner, "_recover_unavailable", forbid("_recover_unavailable"))
+    monkeypatch.setattr(as400_capture, "bootstrap_session", forbid("bootstrap_session"))
+    monkeypatch.setattr(as400_capture, "run_login", forbid("run_login"))
+    monkeypatch.setattr(as400_capture, "restart_as400_session", forbid("restart_as400_session"))
+
+    disconnected_screen = "Cannot connect to host 47.22.32.213 , port 23"
+
+    def run_one_loop_iteration(driver, *, req=None):
+        auto_scanner._stop.clear()
+        monkeypatch.setattr(auto_scanner, "MochaDriver", lambda: driver)
+        if req is not None:
+            auto_scanner.set_request_queue([req])
+        else:
+            auto_scanner.set_request_queue([])
+
+        def stop_on_wait(seconds, *, wake_on_request=True):
+            auto_scanner._stop.set()
+
+        monkeypatch.setattr(auto_scanner, "_interruptible_wait", stop_on_wait)
+        auto_scanner._loop()
+        auto_scanner._stop.clear()
+
+    # Caso A: barrido, prueba cae en Sign On durante la gracia.
+    auto_scanner._remember_not_found("882580")
+    session_keeper.back()
+    drv_sign_on = FakeCaptureDriver([EMPTY_SEARCH, INVALID_ORDER_SCREEN, SIGN_ON_SCREEN])
+    run_one_loop_iteration(drv_sign_on)
+    assert forbidden == []
+
+    # Caso B: barrido, prueba cae en desconexión durante la gracia.
+    auto_scanner._remember_not_found("882580")
+    session_keeper.back()
+    drv_disc = FakeCaptureDriver([EMPTY_SEARCH, INVALID_ORDER_SCREEN, disconnected_screen])
+    run_one_loop_iteration(drv_disc)
+    assert forbidden == []
+
+    # Caso C: petición de PickD, prueba cae en Sign On durante la gracia.
+    session_keeper.back()
+    from datetime import datetime, timezone
+
+    drv_req = FakeCaptureDriver([EMPTY_SEARCH, INVALID_ORDER_SCREEN, SIGN_ON_SCREEN])
+    run_one_loop_iteration(
+        drv_req,
+        req={
+            "id": 99,
+            "order_number": "882580",
+            "attempts": 0,
+            "requested_at": datetime.now(timezone.utc).isoformat(),
+        },
+    )
+    assert forbidden == []
+
+    # Caso D: barrido en enfriamiento de 20 min por Invalid.
+    session_keeper.back()
+    auto_scanner._remember_not_found("882580")
+    auto_scanner._record_invalid_restart("882580")
+    drv_cool = FakeCaptureDriver([EMPTY_SEARCH, INVALID_ORDER_SCREEN, EMPTY_SEARCH, EMPTY_SEARCH])
+    run_one_loop_iteration(drv_cool)
+    assert forbidden == []
 
 
 def test_probe_landing_on_operator_screen_skips_restart(monkeypatch):
@@ -658,7 +741,7 @@ def test_probe_landing_on_operator_screen_skips_restart(monkeypatch):
 
     r = _serve("882580", cap, restarts)
     assert r["request"] == "retry"
-    assert r["action"] == "unavailable"
+    assert r["action"] == "incomplete"
     assert restarts == []
 
 
@@ -678,16 +761,16 @@ def test_sweep_caps_invalid_restarts_to_one_per_number_per_20_min(monkeypatch):
         restarts.append(dead_screen)
 
     assert _step(cap, restarts) == {"action": "not_found", "number": "882580"}
-    assert _step(cap, restarts) == {"action": "unavailable", "number": "882580"}
+    assert _step(cap, restarts) == {"action": "incomplete", "number": "882580"}
     assert len(restarts) == 1
 
     # Siguientes vueltas dentro de 20 min: no vuelve a reiniciar aunque el reinicio tuvo éxito.
     clock["now"] += 600.0
-    assert _step(cap, restarts) == {"action": "unavailable", "number": "882580"}
-    assert _step(cap, restarts) == {"action": "unavailable", "number": "882580"}
+    assert _step(cap, restarts) == {"action": "incomplete", "number": "882580"}
+    assert _step(cap, restarts) == {"action": "incomplete", "number": "882580"}
     assert len(restarts) == 1
 
     # Pasados los 20 min, se permite un nuevo reinicio.
     clock["now"] += 601.0
-    assert _step(cap, restarts) == {"action": "unavailable", "number": "882580"}
+    assert _step(cap, restarts) == {"action": "incomplete", "number": "882580"}
     assert len(restarts) == 2

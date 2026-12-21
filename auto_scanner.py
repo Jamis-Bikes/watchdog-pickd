@@ -473,35 +473,45 @@ def _reset_not_found_for_tests() -> None:
     _invalid_restarts.clear()
 
 
-def _restart_dead_session(label, driver, dead_screen, restart_fn, reason) -> bool:
-    """Reinicia la sesión con Cmd+N si todos los frenos lo permiten.
-
-    Devuelve True si el reinicio tuvo éxito, False si se omitió o falló."""
-    _clear_session_alive()
+def _screen_blocks_restart(dead_screen: str | None, label=None) -> bool:
+    """True si la pantalla o el backoff impiden reiniciar ahora."""
     screen_state = classify_screen(dead_screen) if dead_screen else None
     if (
         screen_state in OPERATOR_SCREENS
         and not ignoring_operator()
         and operator_idle_seconds() < operator_hold_sec(screen_state)
     ):
-        log.info("auto-scan: somebody is on %s — skipping Cmd+N for #%s", screen_state, label)
-        return False
-    can_restart = (
-        driver is not None
-        and hasattr(driver, "new_window")
-        and auto_restart_enabled()
-        and not is_restart_backing_off()
-        and not session_keeper.blocks_restart(dead_screen)
-        and operator_allows_restart()
-    )
-    if not can_restart:
-        if is_restart_backing_off():
+        if label is not None:
+            log.info("auto-scan: somebody is on %s — skipping Cmd+N for #%s", screen_state, label)
+        return True
+    if session_keeper.blocks_restart(dead_screen):
+        return True
+    if is_restart_backing_off():
+        if label is not None:
             log.info(
                 "auto-scan: restart backing off (%.0fs remaining) — skipping Cmd+N for #%s",
                 restart_cooldown_remaining(),
                 label,
             )
-        return False
+        return True
+    return False
+
+
+def _restart_dead_session(label, driver, dead_screen, restart_fn, reason) -> str:
+    """Reinicia la sesión con Cmd+N si todos los frenos lo permiten.
+
+    Devuelve uno de: "restarted", "failed", "blocked", "skipped"."""
+    _clear_session_alive()
+    if _screen_blocks_restart(dead_screen, label=label):
+        return "blocked"
+    can_restart = (
+        driver is not None
+        and hasattr(driver, "new_window")
+        and auto_restart_enabled()
+        and operator_allows_restart()
+    )
+    if not can_restart:
+        return "skipped"
 
     log.warning(
         "auto-scan: AS400 session closed or unavailable for #%s (%s) — restarting session with new window (Cmd+N)",
@@ -514,11 +524,11 @@ def _restart_dead_session(label, driver, dead_screen, restart_fn, reason) -> boo
         record_restart_failure()
         keep_restart_screen(str(label), f"fail: {restart_err}", raw=dead_screen)
         log.warning("auto-scan: session restart failed for #%s (%s)", label, restart_err)
-        return False
+        return "failed"
 
     record_restart_success()
     keep_restart_screen(str(label), "ok", raw=dead_screen)
-    return True
+    return "restarted"
 
 
 def _finish_scan_capture(n: int, text: str, preview_fn) -> dict:
@@ -679,11 +689,15 @@ def run_scan_step(
                 rem,
                 n,
             )
+            return {"action": "incomplete", "number": str(n)}
+        outcome = _restart_dead_session(n, driver, dead_screen, restart_fn, session_err)
+        if outcome == "blocked":
+            return {"action": "incomplete", "number": str(n)}
+        if outcome != "restarted":
             return {"action": "unavailable", "number": str(n)}
-    if not _restart_dead_session(n, driver, dead_screen, restart_fn, session_err):
-        return {"action": "unavailable", "number": str(n)}
-    if from_invalid_probe:
         _record_invalid_restart(n)
+    elif _restart_dead_session(n, driver, dead_screen, restart_fn, session_err) != "restarted":
+        return {"action": "unavailable", "number": str(n)}
 
     try:
         text = capture_fn(str(n), driver)
@@ -719,6 +733,9 @@ def run_scan_step(
             known,
             probe_err,
         )
+        probe_screen = getattr(probe_err, "screen", None)
+        if _invalid_restart_remaining(n) > 0 or _screen_blocks_restart(probe_screen, label=n):
+            return {"action": "incomplete", "number": str(n)}
         return {"action": "unavailable", "number": str(n)}
     except AS400SessionClosed as e2:
         _clear_session_alive()
@@ -1095,8 +1112,12 @@ def serve_request(
                         rem,
                         number,
                     )
-                elif _restart_dead_session(number, driver, probe_screen, restart_fn, probe_err):
+                    return result("retry", "incomplete", f"session: {e}"[:300])
+                outcome = _restart_dead_session(number, driver, probe_screen, restart_fn, probe_err)
+                if outcome == "restarted":
                     _record_invalid_restart(number)
+                if outcome == "blocked":
+                    return result("retry", "incomplete", f"session: {e}"[:300])
                 return result("retry", "unavailable", f"session: {e}"[:300])
         except AS400SessionClosed as e:
             _clear_session_alive()
@@ -1117,7 +1138,12 @@ def serve_request(
             # Ni ésta ni la última: es la sesión. Reiniciamos aquí directamente
             # (bootstrap_session no reinicia una pantalla congelada de Order Inquiry)
             # y la petición vuelve a la cola.
-            _restart_dead_session(number, driver, dead_screen, restart_fn, e)
+            outcome = _restart_dead_session(number, driver, dead_screen, restart_fn, e)
+            if outcome == "blocked" and (
+                session_keeper.blocks_restart(dead_screen)
+                or (dead_screen and classify_screen(dead_screen) in OPERATOR_SCREENS)
+            ):
+                return result("retry", "incomplete", f"session: {e}"[:300])
             return result("retry", "unavailable", f"session: {e}"[:300])
         except (AS400Disconnected, AS400ManualLoginRequired) as e:
             _clear_session_alive()
