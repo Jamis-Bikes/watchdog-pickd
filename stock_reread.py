@@ -96,14 +96,16 @@ SNAPSHOT_KEYS = (
 )
 
 _flag_lock = threading.Lock()
-_flag_cache: dict = {"at": 0.0, "row": None, "door_seeded": False}
+_flag_cache: dict = {"at": 0.0, "row": None, "door_seeded": False, "ttl_sec": None}
 
 # Give a door-seeded flag enough slack so timer jitter around the 300 s off-hours
 # poll never triggers an extra `app_flags` GET right before `bay2_poll_work()` lands.
 DOOR_SEEDED_SLACK_SEC = 15.0
 
 
-def seed_flag(row: dict | None, *, now_mono: float | None = None) -> dict:
+def seed_flag(
+    row: dict | None, *, now_mono: float | None = None, ttl_sec: float | None = None
+) -> dict:
     """Store the `as400_stock_reread` row fetched by `door.bay2_poll_work()`.
 
     `stock_reread` and `auto_scanner` read this cached row instead of hitting
@@ -112,7 +114,7 @@ def seed_flag(row: dict | None, *, now_mono: float | None = None) -> dict:
     normalized = dict(row) if isinstance(row, dict) else {}
     now = time.monotonic() if now_mono is None else now_mono
     with _flag_lock:
-        _flag_cache.update(at=now, row=normalized, door_seeded=True)
+        _flag_cache.update(at=now, row=normalized, door_seeded=True, ttl_sec=ttl_sec)
     return normalized
 
 
@@ -135,6 +137,9 @@ def _flag(client=None) -> dict:
         if _flag_cache["row"] is not None:
             ttl = flag_ttl_sec()
             if _flag_cache.get("door_seeded"):
+                seeded_ttl = _flag_cache.get("ttl_sec")
+                if seeded_ttl is not None:
+                    ttl = max(ttl, float(seeded_ttl))
                 ttl += DOOR_SEEDED_SLACK_SEC
             if now - _flag_cache["at"] < ttl:
                 return _flag_cache["row"]
@@ -153,13 +158,13 @@ def _flag(client=None) -> dict:
         log.warning("stock reread: could not read app_flags (%s) — treating as off", e)
     with _flag_lock:
         if _flag_cache["at"] <= now or _flag_cache["row"] is None:
-            _flag_cache.update(at=now, row=row, door_seeded=False)
+            _flag_cache.update(at=now, row=row, door_seeded=False, ttl_sec=None)
         return _flag_cache["row"]
 
 
 def _reset_for_tests() -> None:
     with _flag_lock:
-        _flag_cache.update(at=0.0, row=None, door_seeded=False)
+        _flag_cache.update(at=0.0, row=None, door_seeded=False, ttl_sec=None)
 
 
 def config(client=None) -> dict:
