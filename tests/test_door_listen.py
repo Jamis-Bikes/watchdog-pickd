@@ -335,14 +335,54 @@ def test_not_listening_falls_back_to_10s_poll_schedule(monkeypatch):
     # Listening, but bay2_poll_work RPC missing → still falls back to 10 s separate polls.
     monkeypatch.setattr(door, "is_daytime_ny", lambda now=None: True)
     monkeypatch.setattr(work_listener, "listening", lambda: True)
-    state_missing = _base_state(poll_work_missing=True)
-    assert door._next_wait_delay(state_missing, now_mono=110.0, is_listening=True) == 10.0
-
+    state_missing = _base_state(poll_work_missing=True, last_poll_work=100.0)
     client = _ScriptedRpcClient(
         [], missing_exc=RuntimeError("PGRST202 Could not find the function")
     )
     door._run_loop_tick(client, "v1", state_missing, now_mono=110.0)
     assert client.select_calls == ["as400_captures", "as400_order_requests"]
+    assert door._next_wait_delay(state_missing, now_mono=110.0, is_listening=True) == 10.0
+
+
+def test_missing_rpc_404_throttles_notify_wakeups_to_poll_sec_while_draining_scanner_events(
+    monkeypatch,
+):
+    monkeypatch.setattr(work_listener, "listening", lambda: True)
+    monkeypatch.setattr(door, "heartbeat", lambda c, v: None)
+    monkeypatch.setattr(door, "recover_stuck", lambda c: 0)
+    monkeypatch.setattr(door, "recover_stuck_requests", lambda c: 0)
+    monkeypatch.setattr(
+        door,
+        "reconcile",
+        lambda c: {"published": 0, "unchanged": 0, "skipped": 0, "failed": 0},
+    )
+    drained: list[float] = []
+    monkeypatch.setattr(door, "drain_order_request_events", lambda c: drained.append(1) or 0)
+
+    client = _ScriptedRpcClient([], missing_exc=RuntimeError("PGRST202 not found"))
+    state = _base_state(last_poll_work=None, poll_work_missing=False)
+
+    # 5 notifies in 5 s while RPC returns 404 → only 1 RPC + 1 fallback pair.
+    for i, t in enumerate((100.0, 101.0, 102.0, 103.0, 104.0)):
+        work_listener.notify_event.set()
+        door._run_loop_tick(client, "v1", state, now_mono=t)
+        assert door._next_wait_delay(state, now_mono=t, is_listening=True) == 10.0 - i
+
+    assert state["poll_work_missing"] is True
+    assert client.rpc_calls == 1
+    assert client.select_calls == ["as400_captures", "as400_order_requests"]
+    # Internal scanner events still drained on every wakeup.
+    assert len(drained) == 5
+
+    # Once poll_sec() (10 s) elapses at t=110, the next poll runs.
+    door._run_loop_tick(client, "v1", state, now_mono=110.0)
+    assert client.rpc_calls == 2
+    assert client.select_calls == [
+        "as400_captures",
+        "as400_order_requests",
+        "as400_captures",
+        "as400_order_requests",
+    ]
 
 
 def test_stock_reread_seeded_flag_survives_300s_listen_window_without_app_flags_reads(monkeypatch):
