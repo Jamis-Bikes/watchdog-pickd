@@ -30,11 +30,8 @@ Daemon de la MacBook de Bay 2 que maneja el AS400 (Mocha TN5250) para PickD: cap
 > **Un `Invalid Order Number` sólo se cree si la sesión demuestra que está viva (21 dic 2026, #882580).**
 > La sesión de Bay 2 quedó congelada mostrando «Invalid Order Number, REENTER» y desde las 08:39 NY
 > el barrido dejó parada la 882580 (real) en `not_found` y una petición de PickD contestó
-> «Not in AS400». Ahora: (1) en `capture_order`, si tras F6 + número la pantalla normalizada no
-> cambia (salvo `reuse_header=False` sobre la cabecera válida de la misma orden), lanza
-> `AS400SessionClosed` en vez de `OrderNotFound` (tanto en espera fija como en `wait_for_settled`);
-> (2) `is_empty_order_search_screen` excluye `Invalid`, así que nunca se aparca; (3)
-> `_another_order_opens` confirma `OrderNotFound` e `Invalid` probando la última orden capturada
+> «Not in AS400». Ahora: (1) `is_empty_order_search_screen` excluye `Invalid`, así que nunca se
+> aparca; (2) `_another_order_opens` confirma `OrderNotFound` probando la última orden capturada
 > (si no hay otra conocida, o no abre, se trata como sesión caída y reinicia): en `serve_request`
 > siempre, y en el barrido a partir del segundo `not_found` seguido del mismo número.
 

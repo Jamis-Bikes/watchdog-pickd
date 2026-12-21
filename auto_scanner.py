@@ -57,7 +57,6 @@ from as400_capture import (
     capture_order,
     classify_screen,
     is_empty_order_search_screen,
-    is_invalid_order_screen,
     is_restart_backing_off,
     keep_restart_screen,
     operator_allows_restart,
@@ -567,18 +566,11 @@ def run_scan_step(
         return {"action": "unavailable", "number": str(n)}
     except (AS400Disconnected, AS400SessionClosed) as e:
         dead_screen = getattr(e, "screen", None)
-        if isinstance(e, AS400SessionClosed) and is_invalid_order_screen(dead_screen or ""):
-            if _another_order_opens(n, e, driver, capture_fn, start=start) is not None:
-                _remember_not_found(n)
-                return {"action": "not_found", "number": str(n)}
-            # Pantalla congelada en Invalid y la conocida tampoco abre: sesión caída, sin aparcar.
-            session_err = e
-        else:
-            parked = _park_if_session_fine(n, e, driver, capture_fn, start=start)
-            if parked is not None:
-                _clear_not_found()
-                return parked
-            session_err = e
+        parked = _park_if_session_fine(n, e, driver, capture_fn, start=start)
+        if parked is not None:
+            _clear_not_found()
+            return parked
+        session_err = e
     except CaptureError:
         # Partial / stalled capture (no END OF ORDER) — retry the same number later.
         return {"action": "incomplete", "number": str(n)}
@@ -603,11 +595,6 @@ def run_scan_step(
             return {"action": "not_found", "number": str(n)}
         return {"action": "unavailable", "number": str(n)}
     except AS400SessionClosed as e2:
-        if is_invalid_order_screen(getattr(e2, "screen", None) or ""):
-            if _another_order_opens(n, e2, driver, capture_fn, start=start) is not None:
-                _remember_not_found(n)
-                return {"action": "not_found", "number": str(n)}
-            return {"action": "unavailable", "number": str(n)}
         parked = _park_if_session_fine(n, e2, driver, capture_fn, start=start)
         if parked is not None:
             _clear_not_found()
@@ -679,9 +666,7 @@ def _another_order_opens(
     PickD nunca aparta, porque apartar adelanta el cursor más allá del número
     (`serve_request`)."""
     screen = getattr(err, "screen", None) or ""
-    is_invalid = isinstance(err, OrderNotFound) or (
-        isinstance(err, AS400SessionClosed) and is_invalid_order_screen(screen)
-    )
+    is_invalid = isinstance(err, OrderNotFound)
     if not is_invalid:
         if not isinstance(err, AS400SessionClosed):
             return None
@@ -934,8 +919,6 @@ def serve_request(
             dead_screen = getattr(e, "screen", None)
             known = _another_order_opens(number, e, driver, capture_fn)
             if known is not None:
-                if is_invalid_order_screen(dead_screen or ""):
-                    return result("not_in_as400", "request_closed", f"#{known} opens")
                 return result("wont_open", "request_closed", f"#{known} opens")
             # Ni ésta ni la última: es la sesión. Reiniciamos aquí directamente
             # (bootstrap_session no reinicia una pantalla congelada de Order Inquiry)

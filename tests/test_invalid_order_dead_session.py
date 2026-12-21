@@ -15,9 +15,9 @@ from as400_capture import (
     KEY_CODES,
     AS400SessionClosed,
     OrderNotFound,
+    _is_invalid_order,
     capture_order,
     is_empty_order_search_screen,
-    is_invalid_order_screen,
 )
 
 INVALID_ORDER_SCREEN = (
@@ -159,49 +159,11 @@ def _step(cap, restarts, start=880112):
     )
 
 
-# ── capture_order: la pantalla tiene que cambiar ─────────────────────────────
-
-
-@pytest.mark.parametrize("wait_settled", ["0", "1"])
-def test_frozen_invalid_screen_raises_session_closed_not_order_not_found(monkeypatch, wait_settled):
-    monkeypatch.setenv("AS400_WAIT_FOR_SETTLED", wait_settled)
-    monkeypatch.setenv("AS400_REFRESH_DEADLINE", "0")
-    driver = FakeCaptureDriver([INVALID_ORDER_SCREEN, INVALID_ORDER_SCREEN])
-
-    with pytest.raises(AS400SessionClosed) as exc:
-        capture_order("882580", driver, page_wait=0)
-
-    assert exc.value.screen == INVALID_ORDER_SCREEN
-    assert "f5" not in driver.keys
-
-
-def test_reuse_header_and_same_order_header_with_reuse_off_still_work():
-    driver_reused = FakeCaptureDriver([HEADER_882580, ITEMS_END])
-    text = capture_order("882580", driver_reused, page_wait=0, reuse_header=True)
-    assert driver_reused.keys == ["f5"]
-    assert "END OF ORDER" in text
-
-    driver_no_reuse = FakeCaptureDriver([HEADER_882580, HEADER_882580, ITEMS_END])
-    text2 = capture_order("882580", driver_no_reuse, page_wait=0, reuse_header=False)
-    assert driver_no_reuse.keys == ["f6", "f5"]
-    assert driver_no_reuse.typed == "882580"
-    assert "END OF ORDER" in text2
-
-
-def test_frozen_different_header_or_empty_search_raises_session_closed():
-    driver_other = FakeCaptureDriver([HEADER_882579, HEADER_882579])
-    with pytest.raises(AS400SessionClosed) as exc_other:
-        capture_order("882580", driver_other, page_wait=0)
-    assert exc_other.value.screen == HEADER_882579
-
-    driver_empty = FakeCaptureDriver([EMPTY_SEARCH, EMPTY_SEARCH])
-    with pytest.raises(AS400SessionClosed) as exc_empty:
-        capture_order("882580", driver_empty, page_wait=0)
-    assert exc_empty.value.screen == EMPTY_SEARCH
+# ── is_empty_order_search_screen excluye Invalid ─────────────────────────────
 
 
 def test_invalid_screen_is_never_classified_as_empty_search():
-    assert is_invalid_order_screen(INVALID_ORDER_SCREEN) is True
+    assert _is_invalid_order(INVALID_ORDER_SCREEN) is True
     assert is_empty_order_search_screen(INVALID_ORDER_SCREEN) is False
     assert is_empty_order_search_screen(EMPTY_SEARCH) is True
 
@@ -294,37 +256,6 @@ def test_serve_request_invalid_same_as_latest_known_does_not_reprobe_itself():
     assert restarts == [INVALID_ORDER_SCREEN]
 
 
-def test_serve_request_frozen_invalid_session_closed_distinguishes_live_vs_dead():
-    _seed_known("882579")
-    restarts = []
-
-    # Sesión viva: #882579 abre → not_in_as400 (no wont_open), sin reinicio.
-    def cap_live(n, drv):
-        if n == "882580":
-            raise AS400SessionClosed("unchanged", screen=INVALID_ORDER_SCREEN)
-        return f"ORDER {n}"
-
-    r_live = _serve("882580", cap_live, restarts)
-    assert r_live == {
-        "action": "request_closed",
-        "number": "882580",
-        "request": "not_in_as400",
-    }
-    assert restarts == []
-
-    # Sesión caída: #882579 tampoco abre → retry/unavailable + reinicio.
-    def cap_dead(n, drv):
-        raise AS400SessionClosed("unchanged", screen=INVALID_ORDER_SCREEN)
-
-    r_dead = _serve("882580", cap_dead, restarts, rid=2)
-    assert r_dead == {
-        "action": "unavailable",
-        "number": "882580",
-        "request": "retry",
-    }
-    assert restarts == [INVALID_ORDER_SCREEN]
-
-
 # ── run_scan_step: primer not_found sin prueba, segundo con prueba ───────────
 
 
@@ -408,7 +339,7 @@ def test_sweep_second_not_found_respects_auto_restart_disabled(monkeypatch):
     assert scanned_store.parked() == {}
 
 
-def test_sweep_frozen_invalid_screen_e2e_restarts_immediately_without_parking():
+def test_sweep_frozen_invalid_screen_e2e_recovers_on_second_not_found():
     _seed_known("882579")
     restarts = []
     state = {"alive": False}
@@ -428,20 +359,35 @@ def test_sweep_frozen_invalid_screen_e2e_restarts_immediately_without_parking():
         restarts.append(dead_screen)
         state["alive"] = True
 
-    r = auto_scanner.run_scan_step(
-        drv,
-        start=880112,
-        capture_fn=cap_e2e,
-        preview_fn=lambda text: {
+    def preview(text):
+        return {
             "order_number": "882580",
             "customer": "BIKES AND MORE",
             "item_count": 1,
             "total_units": 1,
-        },
+        }
+
+    # Primer not_found: no prueba ni reinicia.
+    r1 = auto_scanner.run_scan_step(
+        drv,
+        start=880112,
+        capture_fn=cap_e2e,
+        preview_fn=preview,
         restart_fn=fake_restart,
     )
+    assert r1 == {"action": "not_found", "number": "882580"}
+    assert restarts == []
+    assert scanned_store.parked() == {}
 
-    assert r == {"action": "captured", "number": "882580"}
+    # Segundo not_found: prueba #882579, detecta sesión caída, reinicia y captura #882580.
+    r2 = auto_scanner.run_scan_step(
+        drv,
+        start=880112,
+        capture_fn=cap_e2e,
+        preview_fn=preview,
+        restart_fn=fake_restart,
+    )
+    assert r2 == {"action": "captured", "number": "882580"}
     assert restarts == [INVALID_ORDER_SCREEN]
     assert scanned_store.parked() == {}
 
