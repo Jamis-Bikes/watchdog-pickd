@@ -435,3 +435,58 @@ def test_sweep_post_restart_retry_order_not_found_confirms_with_known():
     )
     assert r_fail == {"action": "unavailable", "number": "882580"}
     assert len(restarts) == 2
+
+
+def test_sweep_caches_proven_alive_session_across_subsequent_steps():
+    """Hallazgo 4 de Codex: tras confirmar una vez con #882579, no la recaptura en cada vuelta."""
+    _seed_known("882579")
+    asked = []
+    restarts = []
+
+    def cap(n, drv):
+        asked.append(n)
+        if n == "882580":
+            raise OrderNotFound("Invalid Order Number", screen=INVALID_ORDER_SCREEN)
+        return f"ORDER {n}"
+
+    assert _step(cap, restarts) == {"action": "not_found", "number": "882580"}
+    assert asked == ["882580"]
+
+    assert _step(cap, restarts) == {"action": "not_found", "number": "882580"}
+    assert asked == ["882580", "882580", "882579"]
+
+    assert _step(cap, restarts) == {"action": "not_found", "number": "882580"}
+    assert _step(cap, restarts) == {"action": "not_found", "number": "882580"}
+    assert asked == ["882580", "882580", "882579", "882580", "882580"]
+    assert restarts == []
+
+
+def test_serve_request_reuses_proven_alive_cache_until_expired(monkeypatch):
+    _seed_known("882579")
+    asked = []
+    restarts = []
+    clock = {"now": 1000.0}
+    monkeypatch.setattr(auto_scanner.time, "monotonic", lambda: clock["now"])
+
+    def cap(n, drv):
+        asked.append(n)
+        if n == "882580":
+            raise OrderNotFound("Invalid Order Number", screen=INVALID_ORDER_SCREEN)
+        return f"ORDER {n}"
+
+    r1 = _serve("882580", cap, restarts, rid=1)
+    assert r1["request"] == "not_in_as400"
+    assert asked == ["882580", "882579"]
+
+    # Dentro de SESSION_PROVEN_ALIVE_SEC: no vuelve a probar #882579.
+    clock["now"] += auto_scanner.SESSION_PROVEN_ALIVE_SEC - 1
+    r2 = _serve("882580", cap, restarts, rid=2)
+    assert r2["request"] == "not_in_as400"
+    assert asked == ["882580", "882579", "882580"]
+
+    # Vencida la caché: vuelve a probar #882579.
+    clock["now"] += 2
+    r3 = _serve("882580", cap, restarts, rid=3)
+    assert r3["request"] == "not_in_as400"
+    assert asked == ["882580", "882579", "882580", "882580", "882579"]
+    assert restarts == []
