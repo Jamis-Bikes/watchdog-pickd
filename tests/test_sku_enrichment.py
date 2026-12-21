@@ -737,6 +737,7 @@ def test_the_expedition_runs_once_and_cannot_take_the_scanner_down(monkeypatch):
     al escaner las ordenes del lunes."""
     import sku_enrichment
 
+    monkeypatch.setenv("SKU_ENRICH_EXPLORE", "1")
     monkeypatch.setattr(sku_enrichment, "_explored", False)
     veces = []
 
@@ -749,6 +750,39 @@ def test_the_expedition_runs_once_and_cannot_take_the_scanner_down(monkeypatch):
     assert sku_enrichment.explore_once(object()) == 0
     # Y no se repite: una vez por proceso.
     assert sku_enrichment.explore_once(object()) == 0
+
+
+def test_explore_once_is_off_by_default(monkeypatch):
+    import sku_enrichment
+
+    monkeypatch.delenv("SKU_ENRICH_EXPLORE", raising=False)
+    monkeypatch.setattr(sku_enrichment, "_explored", False)
+
+    class SpyDriver:
+        def __getattr__(self, name):
+            raise AssertionError(f"unexpected driver call: {name}")
+
+    assert sku_enrichment.explore_once(SpyDriver()) == 0
+    assert sku_enrichment._explored is False
+
+
+def test_keep_screen_never_writes_to_as400_screens(monkeypatch, caplog):
+    import logging
+
+    import sku_enrichment
+
+    monkeypatch.setattr(sku_enrichment, "SCREENS_PER_KIND", 12)
+
+    class SpyClient:
+        def table(self, name):
+            raise AssertionError(f"unexpected Supabase call to {name}")
+
+    with caplog.at_level(logging.DEBUG, logger="pickd-sku-enrichment"):
+        ok = sku_enrichment.keep_screen(
+            "03-4035BL", "detail", "X", "RAW SCREEN", client=SpyClient()
+        )
+    assert ok is False
+    assert "03-4035BL" in caplog.text
 
 
 def test_the_heartbeat_says_which_way_the_step_failed(monkeypatch):

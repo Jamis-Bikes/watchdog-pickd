@@ -605,30 +605,17 @@ def register_from_as400(sku: str, parsed: dict, client=None) -> dict:
 # algo que se mira.
 #
 # Acotado a propósito: unas pocas por clase y por proceso. No es un log.
-SCREENS_PER_KIND = int(os.getenv("SKU_ENRICH_SCREENS_PER_KIND", "12"))
+SCREENS_PER_KIND = int(os.getenv("SKU_ENRICH_SCREENS_PER_KIND", "0"))
 _screens_kept: dict = {}
 
 
 def keep_screen(sku: str, classified: str, after: str, raw: str, client=None) -> bool:
-    """Guarda esta pantalla si aún faltan ejemplares de su clase. Devuelve si la guardó."""
-    if not raw or SCREENS_PER_KIND <= 0:
+    """Registra la muestra sólo en debug local; nunca escribe en Supabase."""
+    # Sin consumidor: las muestras de catálogo ya no se suben a as400_screens (Disk IO de Supabase, 21 dic 2026).
+    if not raw:
         return False
-    n = _screens_kept.get(classified, 0)
-    if n >= SCREENS_PER_KIND:
-        return False
-    _screens_kept[classified] = n + 1
-    try:
-        if client is None:
-            from supabase_client import get_client
-
-            client = get_client()
-        client.table("as400_screens").insert(
-            {"sku": sku, "classified": classified, "after": after, "raw": raw}
-        ).execute()
-        return True
-    except Exception as e:  # noqa: BLE001 — mirar no puede tumbar la barrida
-        log.warning("no se pudo guardar la pantalla de %s (%s)", sku, e)
-        return False
+    log.debug("sku enrich screen %s [%s] (%s): %d chars", sku, classified, after, len(raw))
+    return False
 
 
 # ── la expedición, una vez por proceso ───────────────────────────────────────
@@ -646,7 +633,8 @@ def explore_once(driver) -> int:
     lunes. Si algo sale mal, se anota y la barrida sigue como siempre.
     """
     global _explored
-    if _explored or os.getenv("SKU_ENRICH_EXPLORE", "1") not in ("1", "true", "True", "yes"):
+    # Expedición del 12 sep 2026 completada; apagada por defecto para no subir pantallas sin consumidor (Disk IO de Supabase, 21 dic 2026).
+    if _explored or os.getenv("SKU_ENRICH_EXPLORE", "0") not in ("1", "true", "True", "yes"):
         return 0
     _explored = True
     try:
