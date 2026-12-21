@@ -76,6 +76,8 @@ class FakeCaptureDriver:
         self.screens = list(screens)
         self.keys = []
         self.typed = None
+        self.typed_history = []
+        self.reads = 0
 
     def focus(self):
         pass
@@ -93,8 +95,10 @@ class FakeCaptureDriver:
 
     def type_text(self, text):
         self.typed = text
+        self.typed_history.append(text)
 
     def copy_screen(self, steps=()):
+        self.reads += 1
         if len(self.screens) > 1:
             return self.screens.pop(0)
         return self.screens[0]
@@ -677,17 +681,23 @@ def test_sweep_and_request_respect_blocks_restart_from_probe_sign_on(monkeypatch
 
 
 def test_loop_does_not_call_bootstrap_or_run_login_when_probe_blocked_by_grace(monkeypatch):
-    """Hallazgo 2 (2da revisión de Codex): el siguiente paso de _loop no llama a
-    _recover_unavailable, bootstrap_session ni run_login cuando blocks_restart o
-    el enfriamiento frenan el reinicio."""
+    """Hallazgos 2, 3, 4 y 5 (3ra revisión de Codex): _loop deja pasar la espera
+    inicial y para en la segunda; consume las pantallas previstas; no llama a
+    _recover_unavailable/bootstrap_session/run_login/restart_as400_session; y
+    deja as400_health() en err con la pantalla real."""
+    from datetime import datetime, timezone
+
     _seed_known("882579")
     monkeypatch.setenv("AS400_SESSION_KEEPER", "1")
     monkeypatch.setenv("AS400_RETAKE_WAIT_SEC", "180")
+    monkeypatch.setenv("AS400_PAGE_WAIT", "0")
+    monkeypatch.setenv("AS400_POLL_INTERVAL", "0")
+    monkeypatch.setenv("AS400_REFRESH_TIMEOUT", "0")
     monkeypatch.setattr(auto_scanner, "SCAN_INITIAL_DELAY_SEC", 0.0)
     monkeypatch.setattr(auto_scanner, "as400_capture_mark_automated", lambda: None)
     monkeypatch.setattr(auto_scanner, "operator_idle_seconds", lambda: 120.0)
+    monkeypatch.setattr(auto_scanner, "ignoring_operator", lambda: False)
     monkeypatch.setattr(auto_scanner, "_paced", lambda action, wait, gap_spent=0.0: wait)
-    monkeypatch.setattr(auto_scanner, "note_as400", lambda *a, **kw: None)
 
     forbidden = []
 
@@ -704,59 +714,143 @@ def test_loop_does_not_call_bootstrap_or_run_login_when_probe_blocked_by_grace(m
     monkeypatch.setattr(as400_capture, "restart_as400_session", forbid("restart_as400_session"))
 
     disconnected_screen = "Cannot connect to host 47.22.32.213 , port 23"
+    items_882579_end = (
+        "                            O R D E R   I N Q U I R Y\n"
+        " Order Number: 882579\n"
+        " ITEM 1\n"
+        " END OF ORDER"
+    )
 
     def run_one_loop_iteration(driver, *, req=None):
+        auto_scanner._req_events.clear()
+        auto_scanner._as400_health.update({"at": 0.0, "ok": None, "parked": None})
         auto_scanner._stop.clear()
         monkeypatch.setattr(auto_scanner, "MochaDriver", lambda: driver)
         if req is not None:
             auto_scanner.set_request_queue([req])
         else:
             auto_scanner.set_request_queue([])
+        waits = []
 
-        def stop_on_wait(seconds, *, wake_on_request=True):
-            auto_scanner._stop.set()
+        def stop_on_second_wait(seconds, *, wake_on_request=True):
+            waits.append((seconds, wake_on_request))
+            if len(waits) >= 2:
+                auto_scanner._stop.set()
 
-        monkeypatch.setattr(auto_scanner, "_interruptible_wait", stop_on_wait)
+        monkeypatch.setattr(auto_scanner, "_interruptible_wait", stop_on_second_wait)
         auto_scanner._loop()
         auto_scanner._stop.clear()
+        assert len(waits) == 2
+        assert waits[1] == (auto_scanner.INCOMPLETE_RETRY_SEC, False)
+        assert forbidden == []
+        return waits
 
-    # Caso A: barrido, prueba cae en Sign On durante la gracia.
-    auto_scanner._remember_not_found("882580")
-    session_keeper.back()
-    drv_sign_on = FakeCaptureDriver([EMPTY_SEARCH, INVALID_ORDER_SCREEN, SIGN_ON_SCREEN])
-    run_one_loop_iteration(drv_sign_on)
-    assert forbidden == []
-
-    # Caso B: barrido, prueba cae en desconexión durante la gracia.
-    auto_scanner._remember_not_found("882580")
-    session_keeper.back()
-    drv_disc = FakeCaptureDriver([EMPTY_SEARCH, INVALID_ORDER_SCREEN, disconnected_screen])
-    run_one_loop_iteration(drv_disc)
-    assert forbidden == []
-
-    # Caso C: petición de PickD, prueba cae en Sign On durante la gracia.
-    session_keeper.back()
-    from datetime import datetime, timezone
-
-    drv_req = FakeCaptureDriver([EMPTY_SEARCH, INVALID_ORDER_SCREEN, SIGN_ON_SCREEN])
-    run_one_loop_iteration(
-        drv_req,
-        req={
-            "id": 99,
+    def make_req(rid):
+        return {
+            "id": rid,
             "order_number": "882580",
             "attempts": 0,
             "requested_at": datetime.now(timezone.utc).isoformat(),
-        },
-    )
-    assert forbidden == []
+        }
 
-    # Caso D: barrido en enfriamiento de 20 min por Invalid.
+    # Caso 1a: barrido, Sign On antes de abrir la conocida.
+    auto_scanner._reset_not_found_for_tests()
+    auto_scanner._remember_not_found("882580")
+    session_keeper.back()
+    drv1a = FakeCaptureDriver([EMPTY_SEARCH, INVALID_ORDER_SCREEN, SIGN_ON_SCREEN])
+    run_one_loop_iteration(drv1a)
+    assert drv1a.typed_history == ["882580"]
+    assert drv1a.reads == 4
+    assert auto_scanner.as400_health()["state"] == "err"
+    assert auto_scanner.as400_health()["parked"] == "login"
+
+    # Caso 1b: petición, Sign On antes de abrir la conocida.
+    auto_scanner._reset_not_found_for_tests()
+    session_keeper.back()
+    drv1b = FakeCaptureDriver([EMPTY_SEARCH, INVALID_ORDER_SCREEN, SIGN_ON_SCREEN])
+    run_one_loop_iteration(drv1b, req=make_req(101))
+    assert drv1b.typed_history == ["882580"]
+    assert [e["kind"] for e in auto_scanner._req_events] == ["started", "result"]
+    assert auto_scanner._req_events[1]["outcome"] == "retry"
+    assert auto_scanner.as400_health()["state"] == "err"
+    assert auto_scanner.as400_health()["parked"] == "login"
+
+    # Caso 2: petición, Sign On después de F5 durante la prueba (CaptureError sin .screen).
+    auto_scanner._reset_not_found_for_tests()
+    session_keeper.back()
+    drv2 = FakeCaptureDriver(
+        [EMPTY_SEARCH, INVALID_ORDER_SCREEN, EMPTY_SEARCH, HEADER_882579, SIGN_ON_SCREEN]
+    )
+    run_one_loop_iteration(drv2, req=make_req(102))
+    assert drv2.typed_history == ["882580", "882579"]
+    assert "f5" in drv2.keys
+    assert [e["kind"] for e in auto_scanner._req_events] == ["started", "result"]
+    assert auto_scanner._req_events[1]["outcome"] == "retry"
+    assert auto_scanner.as400_health()["state"] == "err"
+    assert auto_scanner.as400_health()["parked"] == "login"
+
+    # Caso 3: petición, desconexión después de F5 durante la prueba.
+    auto_scanner._reset_not_found_for_tests()
+    session_keeper.back()
+    drv3 = FakeCaptureDriver(
+        [EMPTY_SEARCH, INVALID_ORDER_SCREEN, EMPTY_SEARCH, HEADER_882579, disconnected_screen]
+    )
+    run_one_loop_iteration(drv3, req=make_req(103))
+    assert drv3.typed_history == ["882580", "882579"]
+    assert "f5" in drv3.keys
+    assert [e["kind"] for e in auto_scanner._req_events] == ["started", "result"]
+    assert auto_scanner._req_events[1]["outcome"] == "retry"
+    assert auto_scanner.as400_health()["state"] == "err"
+    assert auto_scanner.as400_health()["parked"] == "disconnected"
+
+    # Caso 4: petición, Customer Display después de F5 con 120 s de inactividad (< 600 s).
+    auto_scanner._reset_not_found_for_tests()
+    session_keeper.back()
+    drv4 = FakeCaptureDriver(
+        [EMPTY_SEARCH, INVALID_ORDER_SCREEN, EMPTY_SEARCH, HEADER_882579, CUSTOMER_DISPLAY_SCREEN]
+    )
+    run_one_loop_iteration(drv4, req=make_req(104))
+    assert drv4.typed_history == ["882580", "882579"]
+    assert "f5" in drv4.keys
+    assert [e["kind"] for e in auto_scanner._req_events] == ["started", "result"]
+    assert auto_scanner._req_events[1]["outcome"] == "retry"
+    assert auto_scanner.as400_health()["state"] == "err"
+    assert auto_scanner.as400_health()["parked"] == "customer_display"
+
+    # Caso 5: petición, Sign On durante el retecleo de la orden solicitada.
+    auto_scanner._reset_not_found_for_tests()
+    session_keeper.back()
+    drv5 = FakeCaptureDriver(
+        [
+            EMPTY_SEARCH,
+            INVALID_ORDER_SCREEN,
+            EMPTY_SEARCH,
+            HEADER_882579,
+            items_882579_end,
+            SIGN_ON_SCREEN,
+        ]
+    )
+    run_one_loop_iteration(drv5, req=make_req(105))
+    assert drv5.typed_history == ["882580", "882579"]
+    assert "f5" in drv5.keys
+    assert [e["kind"] for e in auto_scanner._req_events] == ["started", "result"]
+    assert auto_scanner._req_events[1]["outcome"] == "retry"
+    assert auto_scanner.as400_health()["state"] == "err"
+    assert auto_scanner.as400_health()["parked"] == "login"
+
+    # Caso 6: barrido en enfriamiento de 20 min por Invalid.
+    auto_scanner._reset_not_found_for_tests()
     session_keeper.back()
     auto_scanner._remember_not_found("882580")
     auto_scanner._record_invalid_restart("882580")
-    drv_cool = FakeCaptureDriver([EMPTY_SEARCH, INVALID_ORDER_SCREEN, EMPTY_SEARCH, EMPTY_SEARCH])
-    run_one_loop_iteration(drv_cool)
-    assert forbidden == []
+    drv6 = FakeCaptureDriver(
+        [EMPTY_SEARCH, INVALID_ORDER_SCREEN, EMPTY_SEARCH, INVALID_ORDER_SCREEN]
+    )
+    run_one_loop_iteration(drv6)
+    assert drv6.typed_history == ["882580", "882579"]
+    assert drv6.reads == 5
+    assert auto_scanner.as400_health()["state"] == "err"
+    assert auto_scanner.as400_health()["parked"] == "order_inquiry"
 
 
 def test_probe_landing_on_operator_screen_skips_restart(monkeypatch):
