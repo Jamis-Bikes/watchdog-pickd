@@ -610,10 +610,14 @@ _screens_kept: dict = {}
 
 
 def keep_screen(sku: str, classified: str, after: str, raw: str, client=None) -> bool:
-    """Registra la muestra sólo en debug local; nunca escribe en Supabase."""
+    """Registra hasta SCREENS_PER_KIND muestras por clase en debug local; nunca escribe en Supabase."""
     # Sin consumidor: las muestras de catálogo ya no se suben a as400_screens (Disk IO de Supabase, 21 dic 2026).
-    if not raw:
+    if not raw or SCREENS_PER_KIND <= 0:
         return False
+    n = _screens_kept.get(classified, 0)
+    if n >= SCREENS_PER_KIND:
+        return False
+    _screens_kept[classified] = n + 1
     log.debug("sku enrich screen %s [%s] (%s): %d chars", sku, classified, after, len(raw))
     return False
 
