@@ -599,3 +599,56 @@ def test_second_page_rpc_error_keeps_work_poll_pending(monkeypatch):
     assert state["work_poll_pending"] is False
     assert client.rpc_calls == 3
     assert sent[-1] == "21"
+
+
+def test_failed_recover_stuck_requests_backs_off_instead_of_zero_delay(monkeypatch):
+    monkeypatch.setattr(work_listener, "listening", lambda: True)
+    monkeypatch.setattr(door, "heartbeat", lambda c, v: None)
+    monkeypatch.setattr(
+        door,
+        "reconcile",
+        lambda c: {"published": 0, "unchanged": 0, "skipped": 0, "failed": 0},
+    )
+    monkeypatch.setattr(door, "drain_order_request_events", lambda c: 0)
+
+    calls = {"n": 0, "fail": True}
+
+    def fake_recover(c):
+        calls["n"] += 1
+        if calls["fail"]:
+            raise RuntimeError("postgrest 502")
+        return 0
+
+    monkeypatch.setattr(door, "recover_stuck_requests", fake_recover)
+    client = _ScriptedRpcClient([])
+    state = _base_state(
+        last_heartbeat=200.0,
+        last_reconcile=200.0,
+        last_poll_work=200.0,
+        last_recover_requests=None,
+        next_recover_requests_at=None,
+        recover_failures=0,
+    )
+
+    # First failure at t=100 → backoff 20 s (NOT 0.0).
+    door._run_loop_tick(client, "v1", state, now_mono=100.0)
+    assert calls["n"] == 1
+    assert state["recover_failures"] == 1
+    assert door._next_wait_delay(state, now_mono=100.0, is_listening=True) == 20.0
+
+    # Before backoff expires (t=110): does not retry recover_stuck_requests.
+    door._run_loop_tick(client, "v1", state, now_mono=110.0)
+    assert calls["n"] == 1
+
+    # Second failure at t=120 → backoff 40 s.
+    door._run_loop_tick(client, "v1", state, now_mono=120.0)
+    assert calls["n"] == 2
+    assert state["recover_failures"] == 2
+    assert door._next_wait_delay(state, now_mono=120.0, is_listening=True) == 40.0
+
+    # Success at t=160 resets failures and schedules next run 300 s later.
+    calls["fail"] = False
+    door._run_loop_tick(client, "v1", state, now_mono=160.0)
+    assert calls["n"] == 3
+    assert state["recover_failures"] == 0
+    assert state["next_recover_requests_at"] == 460.0

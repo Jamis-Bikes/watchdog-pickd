@@ -1048,7 +1048,6 @@ def _next_wait_delay(
         ("last_poll_work", listen_safety_sec()),
         ("last_heartbeat", heartbeat_sec(now)),
         ("last_reconcile", reconcile_sec(now)),
-        ("last_recover_requests", recover_requests_sec()),
     )
     remaining = []
     for key, interval in intervals:
@@ -1056,6 +1055,16 @@ def _next_wait_delay(
         if last_at is None:
             return 0.0
         remaining.append(max(0.0, interval - (now_mono - last_at)))
+
+    next_recover = state.get("next_recover_requests_at")
+    if next_recover is not None:
+        remaining.append(max(0.0, next_recover - now_mono))
+    else:
+        last_recover = state.get("last_recover_requests")
+        if last_recover is None:
+            return 0.0
+        remaining.append(max(0.0, recover_requests_sec() - (now_mono - last_recover)))
+
     return _until_open(min(remaining), now)
 
 
@@ -1074,14 +1083,28 @@ def _run_loop_tick(client, version: str, state: dict, *, now_mono: float | None 
     # bay2_poll_work() never hands back a request this tick already closed or started,
     # and immediately sees any row recover_stuck_requests just returned to queued.
     drained = [0]
+    next_recover = state.get("next_recover_requests_at")
+    if next_recover is not None:
+        recover_due = tick_mono >= next_recover - 0.5
+    else:
+        recover_due = _due(
+            state.get("last_recover_requests"), tick_mono, recover_requests_sec(), slack=0.5
+        )
 
     def _drain_and_recover() -> None:
         drained[0] = drain_order_request_events(client) or 0
-        if _due(state.get("last_recover_requests"), tick_mono, recover_requests_sec(), slack=0.5):
+        if recover_due:
             recover_stuck_requests(client)
             state["last_recover_requests"] = tick_mono
+            state["recover_failures"] = 0
+            state["next_recover_requests_at"] = tick_mono + recover_requests_sec()
 
     req_ok = _run_order_requests_step(state, _drain_and_recover)
+    if not req_ok and recover_due:
+        fails = int(state.get("recover_failures") or 0) + 1
+        state["recover_failures"] = fails
+        backoff = min(recover_requests_sec(), poll_sec() * (2 ** min(fails, 5)))
+        state["next_recover_requests_at"] = tick_mono + backoff
 
     is_listening = work_listener.listening()
     notified = work_listener.consume_notify()
@@ -1130,6 +1153,8 @@ def _loop() -> None:
         "recovered_once": False,
         "requests_failing": False,
         "last_recover_requests": None,
+        "next_recover_requests_at": None,
+        "recover_failures": 0,
         "poll_work_missing": False,
         "order_requests_truncated": False,
     }
