@@ -378,7 +378,8 @@ _state_lock = threading.Lock()
 
 
 def listening() -> bool:
-    return _listener.listening() if _listener is not None else False
+    listener = _listener
+    return listener.listening() if listener is not None else False
 
 
 def wait(timeout: float) -> bool:
@@ -386,12 +387,14 @@ def wait(timeout: float) -> bool:
 
 
 def has_pending_notify() -> bool:
-    return _listener.has_pending_notify() if _listener is not None else notify_event.is_set()
+    listener = _listener
+    return listener.has_pending_notify() if listener is not None else notify_event.is_set()
 
 
 def consume_notify() -> bool:
-    if _listener is not None:
-        return _listener.consume_notify()
+    listener = _listener
+    if listener is not None:
+        return listener.consume_notify()
     with _state_lock:
         if not notify_event.is_set():
             return False
@@ -410,12 +413,14 @@ def start_listener(*, on_wake: Callable[[], None] | None = None) -> bool:
     """Start the background LISTEN thread if configured and `psycopg` is available."""
     global _listener, _thread, _logged_disabled
     with _state_lock:
-        if _thread is not None and _thread.is_alive():
-            if _listener is not None and _listener._stop.is_set():
+        thread = _thread
+        listener = _listener
+        if thread is not None and thread.is_alive():
+            if listener is not None and listener._stop.is_set():
                 log.warning("work_listener: previous thread is still stopping — skipping start")
                 return False
-            if on_wake is not None and _listener is not None:
-                _listener._on_wake = on_wake
+            if on_wake is not None and listener is not None:
+                listener._on_wake = on_wake
             return True
 
         url = db_url()
