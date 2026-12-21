@@ -21,6 +21,7 @@ from __future__ import annotations
 import logging
 import os
 import re
+import socket
 import threading
 import time
 from datetime import datetime, timezone
@@ -35,6 +36,7 @@ DEFAULT_CA_CERT_PATH = Path(__file__).resolve().parent / "certs" / "prod-ca-2021
 BACKOFF_INITIAL_SEC = 1.0
 BACKOFF_MAX_SEC = 60.0
 NOTIFY_TIMEOUT_SEC = 5.0
+QUERY_TIMEOUT_SEC = 5.0
 KEEPALIVE_PING_SEC = 180.0
 OFFHOURS_CHECK_SEC = 60.0
 
@@ -62,6 +64,10 @@ def ca_cert_path() -> Path:
 
 def ping_sec() -> float:
     return max(30.0, float(os.getenv("BAY2_WATCHER_PING_SEC", str(KEEPALIVE_PING_SEC))))
+
+
+def query_timeout_sec() -> float:
+    return max(1.0, float(os.getenv("BAY2_WATCHER_QUERY_TIMEOUT_SEC", str(QUERY_TIMEOUT_SEC))))
 
 
 def backoff_delay(attempt: int) -> float:
@@ -104,6 +110,67 @@ def _close_quietly(conn) -> None:
         conn.close()
     except Exception:  # noqa: BLE001
         pass
+
+
+def _conn_fileno(conn) -> int | None:
+    fileno = getattr(conn, "fileno", None)
+    if not callable(fileno):
+        return None
+    try:
+        fd = fileno()
+    except Exception:  # noqa: BLE001
+        return None
+    return fd if isinstance(fd, int) and fd >= 0 else None
+
+
+def _shutdown_fd(fd: int | None) -> None:
+    """Shutdown a duplicated copy of `fd` so any blocked recv/select unblocks immediately."""
+    if fd is None or fd < 0:
+        return
+    dup_fd: int | None = None
+    sock: socket.socket | None = None
+    try:
+        dup_fd = os.dup(fd)
+        try:
+            sock = socket.socket(fileno=dup_fd)
+        except OSError:
+            # Some platforms cannot infer address family from a duplicated fd.
+            for family in (socket.AF_INET, socket.AF_INET6):
+                try:
+                    sock = socket.socket(family, socket.SOCK_STREAM, fileno=dup_fd)
+                    break
+                except OSError:
+                    continue
+        if sock is not None:
+            dup_fd = None  # socket now owns dup_fd
+            sock.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        pass
+    finally:
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+        elif dup_fd is not None:
+            try:
+                os.close(dup_fd)
+            except OSError:
+                pass
+
+
+class _Stopped(Exception):
+    """Internal signal when shutdown interrupts a bounded query/wait."""
+
+
+def _poll_notifies(conn, timeout_sec: float, stop_event: threading.Event) -> bool:
+    received = False
+    for n in conn.notifies(timeout=timeout_sec, stop_after=1):
+        if getattr(n, "channel", CHANNEL) == CHANNEL:
+            received = True
+        if stop_event.is_set():
+            break
+    return received
 
 
 def default_connect(url: str, cert_path: Path):
@@ -155,6 +222,7 @@ class WorkListener:
         on_wake: Callable[[], None] | None = None,
         notify_event: threading.Event | None = None,
         notify_timeout_sec: float = NOTIFY_TIMEOUT_SEC,
+        query_timeout_sec: float | None = None,
         ping_interval_sec: float | None = None,
         offhours_check_sec: float = OFFHOURS_CHECK_SEC,
     ) -> None:
@@ -171,8 +239,12 @@ class WorkListener:
         self._notify_lock = threading.Lock()
         self._listening = threading.Event()
         self._notify_timeout_sec = notify_timeout_sec
+        self._query_timeout_sec = query_timeout_sec
         self._ping_interval_sec = ping_interval_sec
         self._offhours_check_sec = offhours_check_sec
+        self._conn_lock = threading.Lock()
+        self._active_conn = None
+        self._active_fd: int | None = None
 
     def listening(self) -> bool:
         return self._listening.is_set()
@@ -207,6 +279,62 @@ class WorkListener:
             self.notify_event.set()
         self._wake()
 
+    def _set_active_conn(self, conn) -> None:
+        fd = _conn_fileno(conn)
+        with self._conn_lock:
+            self._active_conn = conn
+            self._active_fd = fd
+
+    def _clear_active_conn(self) -> None:
+        with self._conn_lock:
+            self._active_conn = None
+            self._active_fd = None
+
+    def _abort_active_conn(self) -> None:
+        with self._conn_lock:
+            conn = self._active_conn
+            fd = self._active_fd
+        if fd is not None:
+            _shutdown_fd(fd)
+        elif conn is not None:
+            _close_quietly(conn)
+
+    def _run_bounded(self, fn: Callable[[], object], timeout_sec: float):
+        """Run a blocking DB call with a real wall-clock deadline and abort on hang."""
+        done = threading.Event()
+        result: list[object] = []
+        error: list[BaseException] = []
+
+        def _worker() -> None:
+            try:
+                result.append(fn())
+            except BaseException as exc:  # noqa: BLE001
+                error.append(exc)
+            finally:
+                done.set()
+
+        t = threading.Thread(target=_worker, daemon=True, name="work-listener-io")
+        t.start()
+
+        deadline = time.monotonic() + max(0.01, timeout_sec)
+        while not done.is_set():
+            if self._stop.is_set():
+                self._abort_active_conn()
+                done.wait(0.2)
+                raise _Stopped()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                self._abort_active_conn()
+                done.wait(0.2)
+                if self._stop.is_set():
+                    raise _Stopped()
+                raise TimeoutError("query timed out")
+            done.wait(min(0.05, remaining))
+
+        if error:
+            raise error[0]
+        return result[0] if result else None
+
     def _set_listening(self, active: bool, *, wake_on_drop: bool) -> None:
         if active:
             self._listening.set()
@@ -235,9 +363,15 @@ class WorkListener:
             was_listening = False
             try:
                 conn = self._connect_fn(self._url, self._cert_path)
+                self._set_active_conn(conn)
                 if self._stop.is_set():
                     break
-                conn.execute(f"LISTEN {CHANNEL}")
+                q_timeout = (
+                    self._query_timeout_sec
+                    if self._query_timeout_sec is not None
+                    else query_timeout_sec()
+                )
+                self._run_bounded(lambda: conn.execute(f"LISTEN {CHANNEL}"), q_timeout)
                 if self._stop.is_set():
                     break
                 attempt = 0
@@ -259,12 +393,12 @@ class WorkListener:
                         was_listening = False
                         break
 
-                    received = False
-                    for n in conn.notifies(timeout=self._notify_timeout_sec, stop_after=1):
-                        if getattr(n, "channel", CHANNEL) == CHANNEL:
-                            received = True
-                        if self._stop.is_set():
-                            break
+                    received = bool(
+                        self._run_bounded(
+                            lambda: _poll_notifies(conn, self._notify_timeout_sec, self._stop),
+                            self._notify_timeout_sec + q_timeout,
+                        )
+                    )
                     if self._stop.is_set():
                         was_listening = False
                         break
@@ -276,8 +410,11 @@ class WorkListener:
 
                     now_mono = self._monotonic_fn()
                     if (now_mono - last_ping) >= ping_interval:
-                        conn.execute("SELECT 1")
+                        self._run_bounded(lambda: conn.execute("SELECT 1"), q_timeout)
                         last_ping = now_mono
+            except _Stopped:
+                was_listening = False
+                break
             except Exception as exc:  # noqa: BLE001 — listener outlives any connection error
                 if self._stop.is_set():
                     was_listening = False
@@ -293,12 +430,14 @@ class WorkListener:
                 )
                 self._set_listening(False, wake_on_drop=was_listening)
                 was_listening = False
+                self._clear_active_conn()
                 _close_quietly(conn)
                 conn = None
                 if not self._stop.is_set():
                     self._wait_fn(delay)
             finally:
                 self._set_listening(False, wake_on_drop=was_listening and not self._stop.is_set())
+                self._clear_active_conn()
                 _close_quietly(conn)
 
 
