@@ -255,7 +255,7 @@ def test_tick_makes_one_rpc_read_and_feeds_all_consumers(monkeypatch):
         lambda c=None: (_ for _ in ()).throw(AssertionError("unexpected direct app_flags read")),
     )
 
-    door._run_loop_tick(client, "v1", _steady_state(), now_mono=110.0)
+    door._run_loop_tick(client, "v1", _steady_state(), now_mono=110.0, now=NOW)
 
     # Una vuelta = una sola lectura (rpc/bay2_poll_work), 0 SELECTs sueltos.
     assert client.rpc_calls == [("bay2_poll_work", {})]
@@ -360,7 +360,7 @@ def test_non_missing_rpc_error_propagates_instead_of_falling_back():
         rpc_error=APIError({"code": "57014", "message": "canceling statement due to timeout"})
     )
     with pytest.raises(APIError):
-        door._run_loop_tick(client, "v1", _steady_state(), now_mono=110.0)
+        door._run_loop_tick(client, "v1", _steady_state(), now_mono=110.0, now=NOW)
     assert client.select_calls == []
 
 
@@ -488,7 +488,7 @@ def test_consumers_receive_identical_data_from_rpc_and_legacy_reads(monkeypatch)
 
 def test_absent_stock_reread_row_caches_as_off_without_extra_reads():
     client = FakeSupabase(app_flags=[])
-    door._run_loop_tick(client, "v1", _steady_state(), now_mono=110.0)
+    door._run_loop_tick(client, "v1", _steady_state(), now_mono=110.0, now=NOW)
     assert stock_reread.active(client) is False
     assert stock_reread.next_code(client) is None
     assert client.select_calls == []
@@ -539,7 +539,7 @@ def test_tick_drains_scanner_events_before_polling_work():
         {"kind": "result", "id": 7, "order_number": "881500", "outcome": "not_in_as400"}
     )
 
-    door._run_loop_tick(client, "v1", _steady_state(), now_mono=110.0)
+    door._run_loop_tick(client, "v1", _steady_state(), now_mono=110.0, now=NOW)
 
     # drain_order_request_events actualizó la fila a not_in_as400 ANTES de bay2_poll_work(),
     # así que bay2_poll_work() no la devuelve ni la reencola.

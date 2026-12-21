@@ -34,8 +34,10 @@ def _clean_state(monkeypatch, tmp_path):
     auto_scanner._req_queue.clear()
     auto_scanner._req_events.clear()
     auto_scanner._req_current = None
+    auto_scanner._req_rejected.clear()
     auto_scanner._request.clear()
     auto_scanner.request_events_ready.clear()
+    door._reset_rejected_requests_for_tests()
     yield
     door.sending.clear()
     door.busy.clear()
@@ -45,8 +47,10 @@ def _clean_state(monkeypatch, tmp_path):
     auto_scanner._req_queue.clear()
     auto_scanner._req_events.clear()
     auto_scanner._req_current = None
+    auto_scanner._req_rejected.clear()
     auto_scanner._request.clear()
     auto_scanner.request_events_ready.clear()
+    door._reset_rejected_requests_for_tests()
 
 
 class _FakeRpcResult:
