@@ -1216,6 +1216,7 @@ def serve_request(
                     as400_parked=parked,
                 )
         except AS400SessionClosed as e:
+            _clear_session_alive()
             known = _another_order_opens(number, e, driver, capture_fn)
             if known is not None:
                 return result("wont_open", "request_closed", f"#{known} opens")
