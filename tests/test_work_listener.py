@@ -574,3 +574,75 @@ def test_shutdown_fd_unblocks_real_blocked_tcp_socket():
         cli.close()
         peer.close()
         srv.close()
+
+
+def test_stop_listener_waits_for_thread_before_allowing_restart(monkeypatch):
+    import threading
+
+    monkeypatch.setenv("BAY2_WATCHER_DB_URL", FAKE_URL)
+    monkeypatch.setattr(work_listener, "_import_psycopg", lambda: object())
+    monkeypatch.setattr(work_listener, "_default_is_daytime", lambda now: True)
+
+    entered = threading.Event()
+    closed = threading.Event()
+    connect_calls = {"n": 0}
+
+    def fake_connect(url, cert):
+        connect_calls["n"] += 1
+        block = threading.Event()
+
+        def notifies_fn(*, timeout=None, stop_after=None):
+            entered.set()
+            block.wait(5.0)
+            return iter(())
+
+        return FakeConn(notifies_fn=notifies_fn, on_close=lambda: (block.set(), closed.set()))
+
+    monkeypatch.setattr(work_listener, "default_connect", fake_connect)
+
+    assert work_listener.start_listener() is True
+    first_thread = work_listener._thread
+    assert entered.wait(1.0)
+
+    assert work_listener.stop_listener(timeout=2.0) is True
+    assert not first_thread.is_alive()
+    assert closed.is_set()
+
+    # Restart cleanly starts a new thread after the previous one exited.
+    entered.clear()
+    assert work_listener.start_listener() is True
+    assert entered.wait(1.0)
+    assert connect_calls["n"] == 2
+    assert work_listener.stop_listener(timeout=2.0) is True
+
+
+def test_stop_listener_timeout_blocks_duplicate_start(monkeypatch):
+    import threading
+
+    monkeypatch.setenv("BAY2_WATCHER_DB_URL", FAKE_URL)
+    monkeypatch.setattr(work_listener, "_import_psycopg", lambda: object())
+    monkeypatch.setattr(work_listener, "_default_is_daytime", lambda now: True)
+
+    release = threading.Event()
+    started = threading.Event()
+    connect_calls = {"n": 0}
+
+    def slow_connect(url, cert):
+        connect_calls["n"] += 1
+        started.set()
+        release.wait(5.0)
+        return FakeConn()
+
+    monkeypatch.setattr(work_listener, "default_connect", slow_connect)
+
+    assert work_listener.start_listener() is True
+    assert started.wait(1.0)
+
+    try:
+        assert work_listener.stop_listener(timeout=0.05) is False
+        assert work_listener.start_listener() is False
+        assert connect_calls["n"] == 1
+    finally:
+        release.set()
+
+    assert work_listener.stop_listener(timeout=1.0) is True
